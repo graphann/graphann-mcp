@@ -19,5 +19,5 @@ jobs:
   release:
     uses: lukaszraczylo/shared-actions/.github/workflows/go-release.yaml@ffc1ad751f91a789cdf631245913c4e36978fa06 # main
     with:
-      go-version: ">=1.25"
+      go-version: "1.27.5"
     secrets: inherit
