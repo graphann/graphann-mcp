@@ -912,8 +912,8 @@ type RelatedHit struct {
 // found. Legacy means the source has no external id, so it was matched by its text, one hop only.
 type RelatedResult struct {
 	Refused string
-	Source  Hit
 	Hits    []RelatedHit
+	Source  Hit
 	Legacy  bool
 }
 

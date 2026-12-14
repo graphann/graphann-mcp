@@ -65,18 +65,18 @@ func seedLegacy(f *fakeAPI) {
 func TestLegacyFixturesMatchEncoder(t *testing.T) {
 	cases := []struct {
 		name   string
-		doc    int
 		kind   string
-		tags   []string
 		source string
+		tags   []string
+		doc    int
 	}{
-		{"kind tags source", legacyDocFull, "preference", []string{"go", "infra"}, "chat"},
-		{"kind only", legacyDocKind, "decision", nil, ""},
-		{"tags only", 2, "", []string{"db"}, ""},
-		{"source only", 3, "", nil, "docs/readme.md"},
-		{"no external id, all fields", legacyDocNoExt, "fact", []string{"k8s"}, "chat"},
-		{"kind only, no external id", legacyDocLowest, "todo", nil, ""},
-		{"no metadata", legacyDocPlain, "", nil, ""},
+		{"kind tags source", "preference", "chat", []string{"go", "infra"}, legacyDocFull},
+		{"kind only", "decision", "", nil, legacyDocKind},
+		{"tags only", "", "", []string{"db"}, 2},
+		{"source only", "", "docs/readme.md", nil, 3},
+		{"no external id, all fields", "fact", "chat", []string{"k8s"}, legacyDocNoExt},
+		{"kind only, no external id", "todo", "", nil, legacyDocLowest},
+		{"no metadata", "", "", nil, legacyDocPlain},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

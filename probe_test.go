@@ -72,8 +72,8 @@ type prober struct {
 }
 
 type probeItem struct {
-	name string
 	run  func(p *prober, ctx context.Context) (string, string)
+	name string
 }
 
 func TestProbeLiveFeatures(t *testing.T) {
@@ -107,18 +107,18 @@ func TestProbeLiveFeatures(t *testing.T) {
 	p.seed(ctx)
 
 	items := []probeItem{
-		{"1 server version", (*prober).itemVersion},
-		{"2 metadata write and read", (*prober).itemMetadata},
-		{"3 metadata_filter equality", (*prober).itemFilterEquals},
-		{"4 metadata_filter $exists", (*prober).itemFilterExists},
-		{"5 upsert by external id", (*prober).itemUpsert},
-		{"6 read by external id and numeric id", (*prober).itemReadByID},
-		{"7 hybrid search", (*prober).itemHybrid},
-		{"8 rerank", (*prober).itemRerank},
-		{"9 recency, min score, context budget, citations", (*prober).itemV013},
-		{"10 dedup score clean vs prefixed", (*prober).itemDedupScore},
-		{"11 two indexes, model and scores", (*prober).itemTwoIndexes},
-		{"12 creation time", (*prober).itemCreationTime},
+		{(*prober).itemVersion, "1 server version"},
+		{(*prober).itemMetadata, "2 metadata write and read"},
+		{(*prober).itemFilterEquals, "3 metadata_filter equality"},
+		{(*prober).itemFilterExists, "4 metadata_filter $exists"},
+		{(*prober).itemUpsert, "5 upsert by external id"},
+		{(*prober).itemReadByID, "6 read by external id and numeric id"},
+		{(*prober).itemHybrid, "7 hybrid search"},
+		{(*prober).itemRerank, "8 rerank"},
+		{(*prober).itemV013, "9 recency, min score, context budget, citations"},
+		{(*prober).itemDedupScore, "10 dedup score clean vs prefixed"},
+		{(*prober).itemTwoIndexes, "11 two indexes, model and scores"},
+		{(*prober).itemCreationTime, "12 creation time"},
 	}
 	for _, it := range items {
 		res, ev := it.run(p, ctx)

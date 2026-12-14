@@ -235,18 +235,18 @@ func lastSearch(t *testing.T, f *fakeAPI) graphann.SearchRequest {
 
 // toolCase is one tool call and what an agent must see from it.
 type toolCase struct {
-	name string
 	// seed fills the fake before the server starts.
 	seed func(*fakeAPI)
 	// fail, when set, wraps the fake in a failingAPI configured by it.
 	fail func(*failingAPI)
 	args map[string]any
+	// check asserts the effect on the backend.
+	check    func(t *testing.T, f *fakeAPI)
+	name     string
+	contains []string
+	absent   []string
 	// wantToolErr expects a result with IsError set.
 	wantToolErr bool
-	contains    []string
-	absent      []string
-	// check asserts the effect on the backend.
-	check func(t *testing.T, f *fakeAPI)
 }
 
 func runToolCases(t *testing.T, tool string, cases []toolCase) {

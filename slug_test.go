@@ -42,16 +42,16 @@ func TestEncodeMemoryText(t *testing.T) {
 	cases := []struct {
 		name   string
 		kind   string
-		tags   []string
 		source string
 		text   string
 		want   string
+		tags   []string
 	}{
-		{"plain", "", nil, "", "hello world", "hello world"},
-		{"kind only", "preference", nil, "", "likes Go", "[kind:preference] likes Go"},
-		{"tags only", "", []string{"go", "infra"}, "", "uses Go", "[tags:go,infra] uses Go"},
-		{"all", "fact", []string{"Go", "Network"}, "conversation", "port 38888", "[kind:fact tags:go,network source:conversation] port 38888"},
-		{"empty tags filtered", "fact", []string{"", "   "}, "", "x", "[kind:fact] x"},
+		{"plain", "", "", "hello world", "hello world", nil},
+		{"kind only", "preference", "", "likes Go", "[kind:preference] likes Go", nil},
+		{"tags only", "", "", "uses Go", "[tags:go,infra] uses Go", []string{"go", "infra"}},
+		{"all", "fact", "conversation", "port 38888", "[kind:fact tags:go,network source:conversation] port 38888", []string{"Go", "Network"}},
+		{"empty tags filtered", "fact", "", "x", "[kind:fact] x", []string{"", "   "}},
 	}
 	for _, c := range cases {
 		if got := encodeMemoryText(c.kind, c.tags, c.source, c.text); got != c.want {
