@@ -135,6 +135,7 @@ Every setting has a command-line flag and an environment variable. A flag overri
 | `-recall-min-score` | `GRAPHANN_RECALL_MIN_SCORE` | `0.77` | Dense score floor of `memory_recall`. |
 | `-recall-min-rerank` | `GRAPHANN_RECALL_MIN_RERANK` | retired | Ignored. A start with either one logs one warning and does not fail. Recall no longer uses a rerank floor. |
 | `-store-metadata` | `GRAPHANN_STORE_METADATA` | off | Store new memories in metadata mode. See `memory_store`. The variable accepts `1`, `true`, `0` and `false`. |
+| `-no-update-check` | `GRAPHANN_UPDATE_CHECK` | on | Turn the update notice off. The variable turns it off with `0` or `false`. See "Update notice". |
 | `-version` | none | off | Print the version and exit. A release binary prints its tag. A local build prints `dev`. |
 
 A recall threshold that is not a finite number stops the start with an error that names the setting. A value of `GRAPHANN_STORE_METADATA` other than `1`, `true`, `0` or `false` also stops the start.
@@ -144,6 +145,23 @@ Log lines go to stderr. Stdout carries only the MCP protocol, so do not redirect
 ### Network behaviour
 
 The client retries a failed request up to 8 times, with exponential backoff that grows from 100 ms to a maximum of 5 seconds. This absorbs the short `index_not_ready` window that follows the creation of a new index. The first `memory_store` in a brand-new project can take about 10 to 15 seconds for this reason. Later calls are fast.
+
+### Update notice
+
+At most once in 24 hours, the server asks `https://api.github.com/repos/graphann/graphann-mcp/releases/latest` for the latest release. If it is newer than the running version, the server writes one line to stderr:
+
+```
+update: graphann-mcp v0.16.0 is available (running v0.15.9). Update with: brew upgrade --cask graphann-mcp
+```
+
+If the binary does not run from a Homebrew Caskroom, the line ends with `Release page: https://github.com/graphann/graphann-mcp/releases` instead of the brew command. The server never updates itself: you update with Homebrew or from the release page.
+
+- The check runs in the background after the server starts. It never delays the start or a tool call, and it ends when the server ends.
+- The request uses https, has a limit of 5 seconds, and reads at most 64 KiB. It sends the headers `Accept` and `User-Agent` (`graphann-mcp/<version>`) and nothing else: no user name, token, path, host name or project data.
+- The line holds only the two version numbers and fixed text. A tag that is not three numbers, such as a pre-release, and any failure give no notice. The server does not write to stdout.
+- The time of the last attempt is kept in the file `graphann-mcp/update-check` in your user cache directory, as an RFC 3339 time and nothing else. The server writes it after every attempt, also after a failure, so a network failure does not repeat the request in every session. A missing or corrupt file means that the check runs.
+- To turn the check off, start with `-no-update-check` or set `GRAPHANN_UPDATE_CHECK=0` (or `false`). The flag wins over the variable. A value other than `0`, `false`, `1`, `true` or empty logs a warning and leaves the check on. A `dev` build never checks.
+- GitHub limits requests without a token for each address, and several users behind one address can share the limit. A refused request gives no notice and counts as an attempt.
 
 ### Start without a reachable GraphANN
 
