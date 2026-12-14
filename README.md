@@ -131,8 +131,8 @@ Every setting has a command-line flag and an environment variable. A flag overri
 | `-url` | `GRAPHANN_URL` | `http://10.0.1.21:38888` | Base URL of the GraphANN server. |
 | `-tenant` | `GRAPHANN_TENANT` | `<user>-claude` | Tenant name. See the next section. |
 | `-index` | `GRAPHANN_INDEX` | Git repository identity | Index name. See the next section. |
-| `-recall-min-score` | `GRAPHANN_RECALL_MIN_SCORE` | `0.75` | Dense score floor of `memory_recall`. |
-| `-recall-min-rerank` | `GRAPHANN_RECALL_MIN_RERANK` | `-8.94` | Rerank score floor of `memory_recall`. |
+| `-recall-min-score` | `GRAPHANN_RECALL_MIN_SCORE` | `0.77` | Dense score floor of `memory_recall`. |
+| `-recall-min-rerank` | `GRAPHANN_RECALL_MIN_RERANK` | retired | Ignored. A start with either one logs one warning and does not fail. Recall no longer uses a rerank floor. |
 | `-store-metadata` | `GRAPHANN_STORE_METADATA` | off | Store new memories in metadata mode. See `memory_store`. The variable accepts `1`, `true`, `0` and `false`. |
 | `-version` | none | off | Print the version and exit. A release binary prints its tag. A local build prints `dev`. |
 
@@ -206,7 +206,7 @@ Do nothing. The default index follows the git repository, so each repository has
 | Tool | Purpose |
 |------|---------|
 | `memory_store` | Call when you learn a durable fact. Saves one memory. |
-| `memory_recall` | Call at the start of a task. Returns the matches for the task above its score thresholds, best match first, with the score of each. |
+| `memory_recall` | Call at the start of a task. Returns the matches for the task above its score floor, best match first, with the score of each. |
 | `memory_search` | Call for a specific question during the work. Returns ranked results with scores and ids. |
 | `memory_list_recent` | Lists the newest memories. |
 | `memory_forget` | Call only when the user asks or a memory is proven wrong. Deletes a memory by id. A query only lists candidates. |
@@ -305,11 +305,11 @@ Rollback: a release older than this one shows a memory written in metadata mode 
 | `query` | string | yes | none | none |
 | `k` | integer | no | 5 | 20 |
 
-Recall returns one result per memory, best match first, and shows the dense score of each result. It asks the server for rerank scores and drops a result in two cases: its dense score is below 0.75, or its rerank score is below -8.94. A server without a reranker sends no rerank score, and then recall applies the dense rule alone.
+Recall returns one result per memory, best match first, and shows the dense score of each result. It drops a result with a dense score below 0.77. Earlier releases also asked the server for rerank scores and dropped a result below a rerank floor of -8.94. That floor sat 0.008 below the score of a correct memory and lost it in some runs, and with a margin it no longer removed junk, so recall now uses the dense floor only.
 
 A result that passes can still be unrelated, because answered and unanswered queries overlap in score. Check a low score before you use the result. If recall drops every result, it says that no stored memory matched well enough and that `memory_search` shows weaker matches with their scores.
 
-The rerank request adds about 80 ms to a recall. The thresholds come from a small evaluation set. On that set, 9 of 12 unanswered dev queries still returned a result. `experiments.md` has the numbers.
+The floor comes from a small evaluation set. On that set, 10 of 12 unanswered dev queries still returned a result. `experiments.md` has the numbers.
 
 ### memory_search
 
@@ -411,15 +411,15 @@ Set `GRAPHANN_URL` to test against a different server. The evaluation leaves its
 
 ### Check the recall thresholds after a server upgrade
 
-The recall thresholds depend on the score scale of the GraphANN instance. Run this check after you upgrade the server or change its embedding or reranker model:
+The recall floor depends on the score scale of the GraphANN instance. Run this check after you upgrade the server or change its embedding model:
 
 ```sh
 GRAPHANN_EVALSET=1 go test -run '^TestEvalSet$' -count=1 -v .
 ```
 
 The test stores the evaluation set in a throwaway `eval-*` tenant and deletes the tenant at the end. It scores the dev part only.
-The test fails if recall returns a result for more than 80 percent of the unanswered dev queries, or if recall loses an answered query that the baseline returned.
-These levels are what recall reached on 2026-12-14 (junk 0.75, nothing lost). They guard against a regression. They are not a target: the first target of 0.25 was not reachable.
+The test fails if recall returns a result for more than 85 percent of the unanswered dev queries, or if recall loses an answered query that the baseline returned.
+These levels are what recall reached on 2026-12-14 (junk 0.833, nothing lost), rounded up. They guard against a regression. They are not a target: the first target of 0.25 was not reachable.
 
 A failure means that the score scale of the instance moved. Measure the signals again with `GRAPHANN_EVALSIGNALS=1 go test -run '^TestEvalSignals$' -count=1 -v .`.
 Then set `GRAPHANN_RECALL_MIN_SCORE` and `GRAPHANN_RECALL_MIN_RERANK`, or change the constants in `ops.go`.
