@@ -26,10 +26,12 @@ const (
 // both JSON decoding and the auto-generated MCP input schema via
 // github.com/google/jsonschema-go.
 type StoreArgs struct {
-	Text   string   `json:"text" jsonschema:"the fact, preference, decision, or note to remember. Keep it self-contained — future recall will retrieve this verbatim."`
-	Kind   string   `json:"kind,omitempty" jsonschema:"optional category such as fact, preference, decision, event, todo, or reference. Stored with the memory."`
-	Source string   `json:"source,omitempty" jsonschema:"optional source hint: file path, URL, or a short conversational marker."`
-	Tags   []string `json:"tags,omitempty" jsonschema:"optional free-form tags for filtering and future retrieval. Short lowercase words are best."`
+	// Replaces is a pointer so that document id 0 is not the same as an omitted argument.
+	Replaces *int     `json:"replaces,omitempty" jsonschema:"optional document id (the #N shown by memory_search, memory_recall and memory_list_recent) of an outdated memory that this one replaces, because the fact changed. The old memory stays in the index with a replaced marker, and memory_recall stops returning it. Leave it out when nothing is replaced."`
+	Text     string   `json:"text" jsonschema:"the fact, preference, decision, or note to remember. Keep it self-contained — future recall will retrieve this verbatim."`
+	Kind     string   `json:"kind,omitempty" jsonschema:"optional category such as fact, preference, decision, event, todo, or reference. Stored with the memory."`
+	Source   string   `json:"source,omitempty" jsonschema:"optional source hint: file path, URL, or a short conversational marker."`
+	Tags     []string `json:"tags,omitempty" jsonschema:"optional free-form tags for filtering and future retrieval. Short lowercase words are best."`
 }
 
 func registerStore(server *mcp.Server, mem *Memory, f *formatter) {
@@ -39,17 +41,16 @@ func registerStore(server *mcp.Server, mem *Memory, f *formatter) {
 			"a fix for a recurring failure, or a user preference. " +
 			"Store one fact per call, and never a secret, personal data, or something the code or git history already records. " +
 			"Writes are deduplicated: a memory that states the same thing as an existing one is skipped. " +
-			"A changed or contradicting statement is stored as a new memory — forget the outdated one.",
+			"When a fact changed, set replaces to the id of the outdated memory: it stays in the index with a replaced marker, " +
+			"and memory_recall stops returning it. If similar memories exist, the reply lists them: check whether the new one replaces one of them. " +
+			"Without replaces, a changed or contradicting statement is stored beside the old one.",
 		Annotations: writeAnnotations(false),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args StoreArgs) (*mcp.CallToolResult, any, error) {
 		res, err := mem.Store(ctx, args)
 		if err != nil {
 			return errorResult(err.Error()), nil, nil
 		}
-		if res.Duplicate != nil {
-			return formatted(f.duplicate(*res.Duplicate))
-		}
-		return textResult(fmt.Sprintf("Stored memory %s in index %s.", res.ChunkID, mem.IndexID)), nil, nil
+		return formatted(f.stored(res, mem.IndexID))
 	})
 }
 

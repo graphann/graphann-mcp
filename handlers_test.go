@@ -47,7 +47,11 @@ var allToolNames = []string{toolStore, toolSearch, toolRecall, toolForget, toolR
 // failingAPI wraps the fake and fails the calls whose error field is set.
 type failingAPI struct {
 	*fakeAPI
-	searchErr, addErr, statsErr, getDocErr, lookupErr error
+	searchErr, addErr, statsErr, getDocErr, lookupErr, deleteErr error
+	// failAdd, when set, may fail a write after it saw the documents.
+	failAdd func(graphann.AddDocumentsRequest) error
+	// dropMarker models a server that drops the replaced marker but keeps other metadata.
+	dropMarker bool
 }
 
 func (f *failingAPI) Search(ctx context.Context, t, i string, r graphann.SearchRequest) (*graphann.SearchResponse, error) {
@@ -61,7 +65,27 @@ func (f *failingAPI) AddDocuments(ctx context.Context, t, i string, r graphann.A
 	if f.addErr != nil {
 		return nil, f.addErr
 	}
+	if f.failAdd != nil {
+		if err := f.failAdd(r); err != nil {
+			return nil, err
+		}
+	}
+	if f.dropMarker {
+		for _, d := range r.Documents {
+			if md, ok := d.Metadata.(map[string]any); ok {
+				delete(md, metaKeySupersededBy)
+				delete(md, metaKeySupersededAt)
+			}
+		}
+	}
 	return f.fakeAPI.AddDocuments(ctx, t, i, r)
+}
+
+func (f *failingAPI) DeleteDocument(ctx context.Context, t, i string, id int) (*graphann.DeleteDocumentResponse, error) {
+	if f.deleteErr != nil {
+		return nil, f.deleteErr
+	}
+	return f.fakeAPI.DeleteDocument(ctx, t, i, id)
 }
 
 func (f *failingAPI) LookupEntry(ctx context.Context, t, i, ext string) (*graphann.ListDocumentEntry, error) {

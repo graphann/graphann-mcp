@@ -247,6 +247,7 @@ func (f *fakeAPI) GetDocument(_ context.Context, _, _ string, id int) (*graphann
 func (f *fakeAPI) DeleteDocument(_ context.Context, _, _ string, id int) (*graphann.DeleteDocumentResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.tally("DeleteDocument")
 	if id < 0 || id >= len(f.docs) || f.docs[id].deleted {
 		return nil, graphann.ErrNotFound
 	}

@@ -395,3 +395,34 @@ func TestRecallRejectedMessage(t *testing.T) {
 		t.Errorf("message = %q, want %q", out, want)
 	}
 }
+
+func TestEntryShowsReplaced(t *testing.T) {
+	at := time.Date(2026, 12, 14, 9, 30, 0, 0, time.UTC)
+	cases := []struct {
+		name string
+		want string
+		hit  Hit
+	}{
+		{"marker without a known replacement", "(#3) [scope:project date:undated replaced] old",
+			Hit{DocID: 3, HasDoc: true, Text: "old", Replaced: &replacedMark{At: at}}},
+		{"marker with the replacement in the same result", "(#3) [scope:project date:undated replaced by:#7] old",
+			Hit{DocID: 3, HasDoc: true, Text: "old", Replaced: &replacedMark{At: at, ByDoc: 7, HasByDoc: true}}},
+		{"no marker", "(#3) [scope:project date:undated] old", Hit{DocID: 3, HasDoc: true, Text: "old"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := entry(c.hit, noCut); got != c.want {
+				t.Errorf("entry = %q, want %q", got, c.want)
+			}
+		})
+	}
+	f := newFormatter("proj", func() (string, error) { return "abc", nil })
+	got, err := f.get(Hit{DocID: 3, HasDoc: true, Text: "old", Replaced: &replacedMark{At: at}})
+	if err != nil || !strings.Contains(got, "was replaced on 2026-12-14") {
+		t.Errorf("get = %q (%v), want the replaced date", got, err)
+	}
+	plain, _ := f.get(Hit{DocID: 3, HasDoc: true, Text: "old"})
+	if strings.Contains(plain, "replaced") {
+		t.Errorf("get of an active memory = %q", plain)
+	}
+}

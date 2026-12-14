@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -79,6 +80,9 @@ type queryOpts struct {
 	Collapse  bool
 	// Rerank asks the server for rerank scores and drops results below MinRerank.
 	Rerank bool
+	// SkipReplaced leaves out records that carry the replaced marker. The server returns k results
+	// or a few times k with Collapse, so the filter can leave fewer than k.
+	SkipReplaced bool
 }
 
 // defaultQueryOpts is the retrieval configuration used by the tools.
@@ -97,14 +101,16 @@ func defaultRecallConfig() recallConfig {
 
 // opts returns the retrieval options of memory_recall.
 func (c recallConfig) opts() queryOpts {
-	return queryOpts{Collapse: true, MinScore: c.MinScore, Rerank: true, MinRerank: c.MinRerank}
+	return queryOpts{Collapse: true, MinScore: c.MinScore, Rerank: true, MinRerank: c.MinRerank, SkipReplaced: true}
 }
 
 // Hit is one search result with its document coordinates decoded.
 type Hit struct {
 	Created time.Time
 	// Meta is set when the memory was written in metadata mode.
-	Meta       *memoryMeta
+	Meta *memoryMeta
+	// Replaced is set when the memory carries the replaced marker, in either format.
+	Replaced   *replacedMark
 	ChunkID    string
 	Text       string
 	Scope      string
@@ -123,6 +129,7 @@ func toHit(r graphann.SearchResult) Hit {
 	}
 	h.DocID, h.HasDoc = docIDFromMetadata(r.Metadata)
 	h.setMeta(decodeMemoryMeta(r.Metadata))
+	h.Replaced = decodeReplaced(r.Metadata)
 	if m, ok := r.Metadata.(map[string]any); ok {
 		if ci, ok := m["chunk_index"].(float64); ok {
 			h.ChunkIndex = int(ci)
@@ -135,6 +142,25 @@ func toHit(r graphann.SearchResult) Hit {
 func (h *Hit) setMeta(meta *memoryMeta, ok bool) {
 	if ok {
 		h.Meta, h.Created = meta, meta.Created
+	}
+}
+
+// markReplacements names the document id of each replacement that is in hits too. It costs no
+// request: a hit's chunk id is the external id of its memory.
+func markReplacements(hits []Hit) {
+	docs := make(map[string]int, len(hits))
+	for _, h := range hits {
+		if h.HasDoc {
+			docs[h.ChunkID] = h.DocID
+		}
+	}
+	for _, h := range hits {
+		if h.Replaced == nil {
+			continue
+		}
+		if d, ok := docs[h.Replaced.By]; ok {
+			h.Replaced.ByDoc, h.Replaced.HasByDoc = d, true
+		}
 	}
 }
 
@@ -199,7 +225,7 @@ func selectHits(resp *graphann.SearchResponse, k int, o queryOpts) []Hit {
 	}
 	hits := make([]Hit, 0, len(resp.Results))
 	for _, r := range resp.Results {
-		if h := toHit(r); o.passes(h) {
+		if h := toHit(r); o.passes(h) && (!o.SkipReplaced || h.Replaced == nil) {
 			hits = append(hits, h)
 		}
 	}
@@ -213,23 +239,27 @@ func selectHits(resp *graphann.SearchResponse, k int, o queryOpts) []Hit {
 	if len(hits) > k {
 		hits = hits[:k]
 	}
+	markReplacements(hits)
 	return hits
 }
 
-// newMemoryID returns a random external id for a new memory.
-func newMemoryID() (string, error) {
+// newRandomID returns a random external id with the given prefix.
+func newRandomID(prefix string) (string, error) {
 	b := make([]byte, memoryIDBytes)
 	if _, err := rand.Read(b); err != nil {
 		return "", fmt.Errorf("memory id: %w", err)
 	}
-	return memoryIDPrefix + hex.EncodeToString(b), nil
+	return prefix + hex.EncodeToString(b), nil
 }
 
-// StoreResult reports the outcome of Store.
+// StoreResult reports the outcome of Store. A duplicate with Retired set means the new text
+// already existed and only the replaced memory changed.
 type StoreResult struct {
-	Duplicate *Hit
-	ChunkID   string
-	Chunks    int
+	Duplicate  *Hit
+	Retired    *Hit
+	ChunkID    string
+	ExternalID string
+	Chunks     int
 }
 
 // storeFormat is how a process writes memories in metadata mode, once it has checked the server.
@@ -241,7 +271,8 @@ const (
 	formatPrefix
 )
 
-// Store persists a memory unless a lexically equivalent one already exists.
+// Store persists a memory unless a lexically equivalent one already exists. With args.Replaces it
+// also retires the memory with that document id, after the new one is stored.
 func (m *Memory) Store(ctx context.Context, args StoreArgs) (StoreResult, error) {
 	text := strings.TrimSpace(args.Text)
 	if text == "" {
@@ -250,13 +281,139 @@ func (m *Memory) Store(ctx context.Context, args StoreArgs) (StoreResult, error)
 	if err := m.Ensure(ctx); err != nil {
 		return StoreResult{}, fmt.Errorf("bootstrap: %w", err)
 	}
-	if dup, ok := m.findDuplicate(ctx, text); ok {
-		return StoreResult{Duplicate: &dup}, nil
+	var old *oldMemory
+	if args.Replaces != nil {
+		o, err := m.readOld(ctx, *args.Replaces)
+		if err != nil {
+			return StoreResult{}, err
+		}
+		if sameStatement(text, o.hit.body()) {
+			return StoreResult{}, errors.New("the new memory says the same as the one it replaces")
+		}
+		old = &o
 	}
+	dup := m.probe(ctx, text)
+	if dup != nil {
+		if old == nil {
+			return StoreResult{Duplicate: dup}, nil
+		}
+		if err := m.retire(ctx, *old, dup.ChunkID); err != nil {
+			return StoreResult{}, retireError(old.hit.DocID, fmt.Sprintf("memory #%d already holds the new text", dup.DocID), err)
+		}
+		return StoreResult{Duplicate: dup, Retired: &old.hit}, nil
+	}
+	res, err := m.write(ctx, args, text)
+	if err != nil {
+		return StoreResult{}, err
+	}
+	if old != nil {
+		if err := m.retire(ctx, *old, res.ExternalID); err != nil {
+			return StoreResult{}, retireError(old.hit.DocID, "the new memory is stored ("+res.ChunkID+")", err)
+		}
+		res.Retired = &old.hit
+		return res, nil
+	}
+	return res, nil
+}
+
+// retireError tells the agent that the new memory exists and the old one is still active.
+func retireError(oldID int, lead string, cause error) error {
+	return fmt.Errorf("%s, but memory #%d is still active: %w. Call %s id=%d to remove it",
+		lead, oldID, cause, forgetToolName, oldID)
+}
+
+// oldMemory is a memory that a store retires. meta is the raw metadata of a record in the
+// metadata format, which the retire keeps.
+type oldMemory struct {
+	meta map[string]any
+	ext  string
+	hit  Hit
+}
+
+// readOld reads the memory with document id id for a replace. It refuses an unknown id and a
+// memory that is already replaced, and a record whose metadata cannot be read, because the
+// retire rewrites it.
+func (m *Memory) readOld(ctx context.Context, id int) (oldMemory, error) {
+	notFound := fmt.Errorf("no memory with document id %d", id)
+	if id < 0 {
+		return oldMemory{}, notFound
+	}
+	doc, err := m.Client.GetDocument(ctx, m.TenantID, m.IndexID, id)
+	if errors.Is(err, graphann.ErrNotFound) || (err == nil && (doc == nil || len(doc.Chunks) == 0)) {
+		return oldMemory{}, notFound
+	}
+	if err != nil {
+		return oldMemory{}, fmt.Errorf("replace: lookup failed: %w", err)
+	}
+	o := oldMemory{ext: doc.ExternalID, hit: Hit{DocID: id, HasDoc: true, Text: joinChunks(doc.Chunks)}}
+	if strings.HasPrefix(o.ext, metadataIDPrefix) {
+		if m.lookup == nil {
+			return oldMemory{}, errNoLookup
+		}
+		e, err := m.lookup.LookupEntry(ctx, m.TenantID, m.IndexID, o.ext)
+		if err != nil || e == nil {
+			return oldMemory{}, fmt.Errorf("replace: cannot read the metadata of memory #%d, so nothing was written", id)
+		}
+		o.meta = e.Metadata
+		o.hit.applyEntry(e)
+	}
+	if o.hit.Replaced != nil {
+		return oldMemory{}, fmt.Errorf("memory #%d is already replaced", id)
+	}
+	return o, nil
+}
+
+// errMarkerLost means the server did not keep the replaced marker.
+var errMarkerLost = errors.New("the server did not keep the replaced marker")
+
+// retire rewrites old with its text unchanged and the replaced marker added to its metadata, then
+// reads it back to check the marker. A record in the metadata format keeps its external id and is
+// upserted in place. Any other record gets a marked copy under a new id, and the original is
+// deleted only after the copy is checked. It never deletes anything when the marker is lost.
+func (m *Memory) retire(ctx context.Context, old oldMemory, byExt string) error {
+	md := maps.Clone(old.meta)
+	if md == nil {
+		md = map[string]any{}
+	}
+	md[metaKeySupersededBy] = byExt
+	md[metaKeySupersededAt] = m.now().UTC().Format(time.RFC3339)
+	doc := graphann.Document{ID: old.ext, Text: old.hit.Text, Metadata: md, Upsert: true}
+	inPlace := strings.HasPrefix(old.ext, metadataIDPrefix)
+	if !inPlace {
+		id, err := newRandomID(metadataIDPrefix)
+		if err != nil {
+			return err
+		}
+		doc.ID = id
+	}
+	if _, err := m.put(ctx, doc); err != nil {
+		return err
+	}
+	if m.lookup == nil {
+		return errNoLookup
+	}
+	entry, err := m.lookup.LookupEntry(ctx, m.TenantID, m.IndexID, doc.ID)
+	if err != nil {
+		return fmt.Errorf("read back the marker: %w", err)
+	}
+	if entry == nil || decodeReplaced(entry.Metadata) == nil {
+		return errMarkerLost
+	}
+	if inPlace {
+		return nil
+	}
+	if _, err := m.Client.DeleteDocument(ctx, m.TenantID, m.IndexID, old.hit.DocID); err != nil {
+		return fmt.Errorf("delete the original after the marked copy was written: %w", err)
+	}
+	return nil
+}
+
+// write stores the new memory in the format of this process.
+func (m *Memory) write(ctx context.Context, args StoreArgs, text string) (StoreResult, error) {
 	if m.metadataMode {
 		return m.storeStable(ctx, args, text)
 	}
-	id, err := newMemoryID()
+	id, err := newRandomID(memoryIDPrefix)
 	if err != nil {
 		return StoreResult{}, fmt.Errorf("store: %w", err)
 	}
@@ -272,7 +429,7 @@ func (m *Memory) put(ctx context.Context, doc graphann.Document) (StoreResult, e
 	if resp.Added == 0 || len(resp.ChunkIDs) == 0 {
 		return StoreResult{}, errors.New("store: GraphANN reported 0 documents added")
 	}
-	return StoreResult{ChunkID: resp.ChunkIDs[0], Chunks: len(resp.ChunkIDs)}, nil
+	return StoreResult{ChunkID: resp.ChunkIDs[0], ExternalID: doc.ID, Chunks: len(resp.ChunkIDs)}, nil
 }
 
 // stableMemoryID returns the external id of a memory in metadata mode. It derives from the text
@@ -345,19 +502,20 @@ func (m *Memory) keptMetadata(ctx context.Context, id string) (bool, error) {
 	return ok, nil
 }
 
-// findDuplicate reports a stored memory equivalent to text. A failed probe
-// is treated as "no duplicate": storing twice beats losing a memory.
-func (m *Memory) findDuplicate(ctx context.Context, text string) (Hit, bool) {
-	hits, err := m.Query(ctx, text, dedupProbeK, queryOpts{})
+// probe searches for a stored memory that states the same thing as text. A replaced memory does
+// not count, so its statement can be stored again. A failed probe is treated as "no duplicate":
+// storing twice beats losing a memory.
+func (m *Memory) probe(ctx context.Context, text string) *Hit {
+	hits, err := m.Query(ctx, text, dedupProbeK, queryOpts{SkipReplaced: true})
 	if err != nil {
-		return Hit{}, false
+		return nil
 	}
 	for _, h := range hits {
 		if h.Score >= dedupThreshold && sameStatement(text, h.body()) {
-			return h, true
+			return &h
 		}
 	}
-	return Hit{}, false
+	return nil
 }
 
 // words lowercases s and splits it into letter/digit runs.
@@ -451,27 +609,34 @@ func (m *Memory) Get(ctx context.Context, id int) (Hit, error) {
 		return Hit{}, fmt.Errorf("get: lookup failed: %w", err)
 	}
 	h := Hit{DocID: id, HasDoc: true, Text: joinChunks(doc.Chunks)}
-	h.setMeta(m.metaOf(ctx, doc.ExternalID))
+	h.applyEntry(m.entryOf(ctx, doc.ExternalID))
 	return h, nil
 }
 
-// metaOf returns the metadata of the memory with external id ext. A document read returns none,
-// so it takes one lookup by id, but only for a metadata-mode id. Any other memory is in prefix
-// format. A failed lookup leaves the fields out; it is logged without memory text. A record that
-// the capability fallback rewrote keeps its id and has no marker, so it reads as prefix text.
-func (m *Memory) metaOf(ctx context.Context, ext string) (*memoryMeta, bool) {
+// entryOf returns the listed entry of the memory with external id ext, with its metadata. A document
+// read returns none, so it takes one lookup by id, but only for a metadata-mode id. Any other
+// memory is in prefix format and costs no request. A failed lookup returns nil and is logged
+// without memory text. A record that the capability fallback rewrote keeps its id and has no
+// format marker, so it reads as prefix text.
+func (m *Memory) entryOf(ctx context.Context, ext string) *graphann.ListDocumentEntry {
 	if !strings.HasPrefix(ext, metadataIDPrefix) || m.lookup == nil {
-		return nil, false
+		return nil
 	}
 	entry, err := m.lookup.LookupEntry(ctx, m.TenantID, m.IndexID, ext)
 	if err != nil {
 		log.Printf("metadata lookup failed: %v", err)
-		return nil, false
+		return nil
 	}
-	if entry == nil {
-		return nil, false
+	return entry
+}
+
+// applyEntry takes the format fields and the replaced marker from a listed entry, if there is one.
+func (h *Hit) applyEntry(e *graphann.ListDocumentEntry) {
+	if e == nil {
+		return
 	}
-	return decodeMemoryMeta(entry.Metadata)
+	h.setMeta(decodeMemoryMeta(e.Metadata))
+	h.Replaced = decodeReplaced(e.Metadata)
 }
 
 func (m *Memory) forgetByID(ctx context.Context, id int) (ForgetResult, error) {
@@ -486,7 +651,7 @@ func (m *Memory) forgetByID(ctx context.Context, id int) (ForgetResult, error) {
 		return ForgetResult{}, fmt.Errorf("forget: lookup failed: %w", err)
 	}
 	h := Hit{DocID: id, HasDoc: true, Text: joinChunks(doc.Chunks)}
-	h.setMeta(m.metaOf(ctx, doc.ExternalID))
+	h.applyEntry(m.entryOf(ctx, doc.ExternalID))
 	return m.deleteDoc(ctx, h)
 }
 
@@ -500,9 +665,10 @@ func (m *Memory) deleteDoc(ctx context.Context, h Hit) (ForgetResult, error) {
 
 // RecentItem is one memory returned by ListRecent.
 type RecentItem struct {
-	Meta  *memoryMeta
-	Text  string
-	DocID int
+	Meta     *memoryMeta
+	Replaced *replacedMark
+	Text     string
+	DocID    int
 }
 
 // ListRecent returns up to k live memories, newest first. GraphANN has no
@@ -546,7 +712,10 @@ func (m *Memory) attachMeta(ctx context.Context, items []RecentItem, exts []stri
 		sem <- struct{}{}
 		go func() {
 			defer func() { <-sem; wg.Done() }()
-			items[i].Meta, _ = m.metaOf(ctx, exts[i])
+			if e := m.entryOf(ctx, exts[i]); e != nil {
+				items[i].Meta, _ = decodeMemoryMeta(e.Metadata)
+				items[i].Replaced = decodeReplaced(e.Metadata)
+			}
 		}()
 	}
 	wg.Wait()

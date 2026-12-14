@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -25,7 +26,13 @@ const (
 
 	scopeProject = "project"
 	undatedLabel = "undated"
-	dateLayout   = "2006-01-02"
+	// replacedSeg marks a memory that a newer one replaced.
+	replacedSeg = "replaced"
+	// retiredFmt takes the document id of the replaced memory and its replacement. A rewrite gives
+	// the old memory a new document id.
+	retiredFmt = "Memory #%d is marked as replaced by %s, and recall leaves it out. " +
+		"The server gave it a new document id when it rewrote it: find it with " + searchToolName + "."
+	dateLayout = "2006-01-02"
 
 	scoreSegFmt          = "score:%.3f"
 	candidateScoreSegFmt = "score:%.2f"
@@ -146,6 +153,12 @@ func entry(h Hit, limit int, extra ...string) string {
 	}
 	segs := append(make([]string, 0, len(extra)+5), extra...)
 	segs = append(segs, "scope:"+scope, "date:"+date)
+	if h.Replaced != nil {
+		segs = append(segs, replacedSeg)
+		if h.Replaced.HasByDoc {
+			segs = append(segs, fmt.Sprintf("by:#%d", h.Replaced.ByDoc))
+		}
+	}
 	if kind != "" {
 		segs = append(segs, "kind:"+kind)
 	}
@@ -215,6 +228,7 @@ func (f *formatter) related(id int, res RelatedResult) (string, error) {
 func (it RecentItem) hit() Hit {
 	h := Hit{DocID: it.DocID, HasDoc: true, Text: it.Text}
 	h.setMeta(it.Meta, it.Meta != nil)
+	h.Replaced = it.Replaced
 	return h
 }
 
@@ -249,5 +263,32 @@ func (f *formatter) duplicate(h Hit) (string, error) {
 }
 
 func (f *formatter) get(h Hit) (string, error) {
+	if h.Replaced != nil {
+		lead := replacedLead(h.Replaced)
+		return f.withBlock(lead, entry(h, noCut)+"\n")
+	}
 	return f.block(entry(h, noCut) + "\n")
+}
+
+// replacedLead says that a memory was replaced, and when.
+func replacedLead(r *replacedMark) string {
+	if r.At.IsZero() {
+		return "This memory was replaced by a newer one. Recall leaves it out."
+	}
+	return fmt.Sprintf("This memory was replaced on %s by a newer one. Recall leaves it out.", r.At.UTC().Format(dateLayout))
+}
+
+// stored renders the reply of memory_store.
+func (f *formatter) stored(res StoreResult, index string) (string, error) {
+	switch {
+	case res.Duplicate != nil && res.Retired != nil:
+		lead := fmt.Sprintf("Memory %s already holds this text, so nothing new was stored. "+retiredFmt,
+			hitLabel(*res.Duplicate), res.Retired.DocID, "#"+strconv.Itoa(res.Duplicate.DocID))
+		return f.withBlock(lead, entry(*res.Duplicate, forgetSnippetLen)+"\n")
+	case res.Duplicate != nil:
+		return f.duplicate(*res.Duplicate)
+	case res.Retired != nil:
+		return fmt.Sprintf("Stored memory %s in index %s. "+retiredFmt, res.ChunkID, index, res.Retired.DocID, "the new memory"), nil
+	}
+	return fmt.Sprintf("Stored memory %s in index %s.", res.ChunkID, index), nil
 }

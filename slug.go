@@ -17,6 +17,10 @@ const (
 	metaKeySource  = "source"
 	metaKeyCreated = "created_at"
 	metaKeyFormat  = "mem_format"
+	// metaKeySupersededBy and metaKeySupersededAt mark a replaced memory. They can sit on a record
+	// of either format, so they do not depend on mem_format.
+	metaKeySupersededBy = "superseded_by"
+	metaKeySupersededAt = "superseded_at"
 	// metadataFormat is the value of mem_format. Format 1 is the text prefix, which has no marker.
 	metadataFormat = 2
 )
@@ -27,6 +31,34 @@ type memoryMeta struct {
 	Kind    string
 	Source  string
 	Tags    []string
+}
+
+// replacedMark says that a memory was replaced. By is the external id of the replacement. ByDoc is
+// its document id, known only when the replacement is in the same result.
+type replacedMark struct {
+	At       time.Time
+	By       string
+	ByDoc    int
+	HasByDoc bool
+}
+
+// decodeReplaced reads the replaced marker of a record, or returns nil when it has none.
+func decodeReplaced(md any) *replacedMark {
+	m, ok := md.(map[string]any)
+	if !ok {
+		return nil
+	}
+	by, _ := m[metaKeySupersededBy].(string)
+	if by == "" {
+		return nil
+	}
+	mark := &replacedMark{By: by}
+	if s, ok := m[metaKeySupersededAt].(string); ok {
+		if t, err := time.Parse(time.RFC3339, s); err == nil {
+			mark.At = t.UTC()
+		}
+	}
+	return mark
 }
 
 // decodeMemoryMeta reads the metadata a server returned for a memory. It reports false when the

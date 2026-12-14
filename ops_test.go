@@ -820,3 +820,444 @@ func TestMetadataModeRoundTripThroughTools(t *testing.T) {
 		})
 	}
 }
+
+const (
+	oldFact = "Deploys use Jenkins on the build host"
+	newFact = "Deploys use ArgoCD on the home cluster"
+)
+
+// replaceShape seeds the old record of a replace in one storage shape and names what an agent
+// sees of it.
+type replaceShape struct {
+	seed func(f *fakeAPI)
+	name string
+	// meta is the kind, tags and source segments that must survive the retire.
+	meta string
+}
+
+var replaceShapes = []replaceShape{
+	{func(f *fakeAPI) {
+		seedMeta(f, metadataIDPrefix+"old", oldFact, 0.9, metaDoc("2026-12-01T00:00:00Z", map[string]any{
+			metaKeyKind: "fact", metaKeyTags: []any{"ci"}, metaKeySource: "chat"}))
+	}, "mem2_ metadata record", "kind:fact tags:ci source:chat"},
+	{func(f *fakeAPI) { seedScored(f, "mem_old", "[kind:fact tags:ci source:chat] "+oldFact, 0.9) }, "legacy mem_ prefix record", "kind:fact tags:ci source:chat"},
+	{func(f *fakeAPI) { seedScored(f, "", "[kind:fact tags:ci source:chat] "+oldFact, 0.9) }, "legacy record without external id", "kind:fact tags:ci source:chat"},
+}
+
+// storeHarness builds a harness over seed with a fixed clock and the given store format.
+func storeHarness(t *testing.T, seed func(*fakeAPI), metadata bool) *harness {
+	t.Helper()
+	h := newHarness(t, func(f *fakeAPI) {
+		f.scores[newFact] = 0.9
+		if seed != nil {
+			seed(f)
+		}
+	})
+	h.mem.WithMetadataMode(metadata).now = func() time.Time { return fixedNow }
+	return h
+}
+
+func toolText(t *testing.T, h *harness, tool string, args map[string]any) string {
+	t.Helper()
+	res, err := h.call(t, tool, args)
+	if err != nil {
+		t.Fatalf("%s: %v", tool, err)
+	}
+	if res.IsError {
+		t.Fatalf("%s: error result %q", tool, resultText(t, res))
+	}
+	return resultText(t, res)
+}
+
+// liveWith returns the live documents of f whose first chunk contains s.
+func liveWith(f *fakeAPI, s string) []*fakeDoc {
+	var out []*fakeDoc
+	for _, d := range f.docs {
+		if !d.deleted && strings.Contains(d.chunks[0], s) {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func lineWith(text, s string) string {
+	for _, l := range strings.Split(text, "\n") {
+		if strings.Contains(l, s) {
+			return l
+		}
+	}
+	return ""
+}
+
+func TestReplaceRetiresTheOldRecord(t *testing.T) {
+	for _, shape := range replaceShapes {
+		for _, metadata := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, metadata mode %v", shape.name, metadata), func(t *testing.T) {
+				h := storeHarness(t, shape.seed, metadata)
+				before := h.fake.docs[0].chunks[0]
+				reply := toolText(t, h, toolStore, map[string]any{"text": newFact, "replaces": 0})
+				for _, want := range []string{"Stored memory", "Memory #0 is marked as replaced"} {
+					if !strings.Contains(reply, want) {
+						t.Errorf("reply lacks %q:\n%s", want, reply)
+					}
+				}
+				recall := toolText(t, h, toolRecall, map[string]any{"query": "deploys"})
+				if !strings.Contains(recall, newFact) || strings.Contains(recall, oldFact) {
+					t.Errorf("recall must return the new fact and not the old one:\n%s", recall)
+				}
+				search := toolText(t, h, toolSearch, map[string]any{"query": "deploys"})
+				line := lineWith(search, oldFact)
+				if !strings.Contains(line, " replaced") || !strings.Contains(line, shape.meta) {
+					t.Errorf("search line of the old record = %q, want replaced and %q", line, shape.meta)
+				}
+				if strings.Contains(lineWith(search, newFact), "replaced") {
+					t.Errorf("the new record must not be marked:\n%s", search)
+				}
+				old := liveWith(h.fake, oldFact)
+				if len(old) != 1 || old[0].chunks[0] != before {
+					t.Fatalf("old record = %+v, want one live copy with text %q", old, before)
+				}
+				fresh := liveWith(h.fake, newFact)
+				if len(fresh) != 1 {
+					t.Fatalf("new records = %d, want 1", len(fresh))
+				}
+				if got := old[0].meta[metaKeySupersededBy]; got != fresh[0].externalID {
+					t.Errorf("superseded_by = %v, want the external id %q", got, fresh[0].externalID)
+				}
+				if got := old[0].meta[metaKeySupersededAt]; got != "2026-12-14T09:30:15Z" {
+					t.Errorf("superseded_at = %v, want the clock time", got)
+				}
+				if _, ok := fresh[0].meta[metaKeySupersededBy]; ok {
+					t.Error("the new record must carry no marker")
+				}
+				if liveDocs(h.fake) != 2 {
+					t.Errorf("live documents = %d, want 2", liveDocs(h.fake))
+				}
+				_, isMeta := decodeMemoryMeta(old[0].meta)
+				if want := shape.name == replaceShapes[0].name; isMeta != want {
+					t.Errorf("old record has mem_format = %v, want %v", isMeta, want)
+				}
+				if isLegacy := !strings.HasPrefix(shape.name, "mem2_"); isLegacy && !strings.HasPrefix(old[0].externalID, metadataIDPrefix) {
+					t.Errorf("marked copy id = %q, want the %q prefix", old[0].externalID, metadataIDPrefix)
+				}
+			})
+		}
+	}
+}
+
+func TestReplacedRecordShowsInReads(t *testing.T) {
+	for _, shape := range replaceShapes {
+		t.Run(shape.name, func(t *testing.T) {
+			h := storeHarness(t, shape.seed, true)
+			toolText(t, h, toolStore, map[string]any{"text": newFact, "replaces": 0})
+			// The rewrite gave the old memory a new document id.
+			oldID := -1
+			for i, d := range h.fake.docs {
+				if !d.deleted && strings.Contains(d.chunks[0], oldFact) {
+					oldID = i
+				}
+			}
+			get := toolText(t, h, toolGet, map[string]any{"id": oldID})
+			for _, want := range []string{"was replaced on 2026-12-14", oldFact, " replaced", shape.meta} {
+				if !strings.Contains(get, want) {
+					t.Errorf("get lacks %q:\n%s", want, get)
+				}
+			}
+			recent := toolText(t, h, toolListRecent, nil)
+			if line := lineWith(recent, oldFact); !strings.Contains(line, " replaced") || !strings.Contains(line, shape.meta) {
+				t.Errorf("list_recent line = %q", line)
+			}
+			forget := toolText(t, h, toolForget, map[string]any{"query": "Jenkins build host"})
+			if line := lineWith(forget, oldFact); !strings.Contains(line, " replaced") {
+				t.Errorf("forget candidate line = %q", line)
+			}
+		})
+	}
+}
+
+func TestReplaceNamesTheReplacementInSearch(t *testing.T) {
+	h := storeHarness(t, replaceShapes[0].seed, true)
+	toolText(t, h, toolStore, map[string]any{"text": newFact, "replaces": 0})
+	search := toolText(t, h, toolSearch, map[string]any{"query": "deploys"})
+	newID := -1
+	for i, d := range h.fake.docs {
+		if !d.deleted && d.chunks[0] == newFact {
+			newID = i
+		}
+	}
+	if line := lineWith(search, oldFact); !strings.Contains(line, fmt.Sprintf("by:#%d", newID)) {
+		t.Errorf("old record line = %q, want the replacement #%d", line, newID)
+	}
+}
+
+func TestReplaceOrder(t *testing.T) {
+	t.Run("a failed retire write leaves the new memory and the old one active", func(t *testing.T) {
+		for _, shape := range replaceShapes {
+			h := newFailingHarness(t, func(f *fakeAPI) { f.scores[newFact] = 0.9; shape.seed(f) }, func(a *failingAPI) {
+				a.failAdd = func(r graphann.AddDocumentsRequest) error {
+					if md, ok := r.Documents[0].Metadata.(map[string]any); ok && md[metaKeySupersededBy] != nil {
+						return errors.New("write refused")
+					}
+					return nil
+				}
+			})
+			res, err := h.call(t, toolStore, map[string]any{"text": newFact, "replaces": 0})
+			if err != nil || !res.IsError {
+				t.Fatalf("%s: want an error result, got err=%v res=%+v", shape.name, err, res)
+			}
+			text := resultText(t, res)
+			for _, want := range []string{"new memory is stored", "memory #0 is still active", "memory_forget id=0"} {
+				if !strings.Contains(text, want) {
+					t.Errorf("%s: error lacks %q: %s", shape.name, want, text)
+				}
+			}
+			if len(liveWith(h.fake, newFact)) != 1 || len(liveWith(h.fake, oldFact)) != 1 || h.fake.docs[0].deleted || h.fake.docs[0].meta[metaKeySupersededBy] != nil {
+				t.Errorf("%s: want the new memory stored and the old one untouched", shape.name)
+			}
+		}
+	})
+	t.Run("a failed new write changes nothing", func(t *testing.T) {
+		for _, shape := range replaceShapes {
+			h := newFailingHarness(t, func(f *fakeAPI) { f.scores[newFact] = 0.9; shape.seed(f) }, func(a *failingAPI) { a.addErr = errors.New("write refused") })
+			res, err := h.call(t, toolStore, map[string]any{"text": newFact, "replaces": 0})
+			if err != nil || !res.IsError {
+				t.Fatalf("%s: want an error result, got err=%v res=%+v", shape.name, err, res)
+			}
+			if len(h.fake.adds) != 0 || len(h.fake.docs) != 1 || h.fake.docs[0].deleted || h.fake.docs[0].meta[metaKeySupersededBy] != nil {
+				t.Errorf("%s: want no change, got adds=%d docs=%d", shape.name, len(h.fake.adds), len(h.fake.docs))
+			}
+		}
+	})
+	t.Run("a legacy record is deleted only after its marked copy is written", func(t *testing.T) {
+		h := newFailingHarness(t, func(f *fakeAPI) { f.scores[newFact] = 0.9; replaceShapes[1].seed(f) }, func(a *failingAPI) { a.deleteErr = errors.New("delete refused") })
+		res, err := h.call(t, toolStore, map[string]any{"text": newFact, "replaces": 0})
+		if err != nil || !res.IsError {
+			t.Fatalf("want an error result, got err=%v res=%+v", err, res)
+		}
+		if text := resultText(t, res); !strings.Contains(text, "memory_forget id=0") {
+			t.Errorf("error = %q, want the forget hint", text)
+		}
+		marked := 0
+		for _, d := range liveWith(h.fake, oldFact) {
+			if d.meta[metaKeySupersededBy] != nil {
+				marked++
+			}
+		}
+		if marked != 1 || h.fake.docs[0].deleted {
+			t.Errorf("marked copies = %d, original deleted = %v, want 1 and false", marked, h.fake.docs[0].deleted)
+		}
+	})
+	t.Run("the copy is written before the delete", func(t *testing.T) {
+		var order []string
+		h := newFailingHarness(t, func(f *fakeAPI) { f.scores[newFact] = 0.9; replaceShapes[2].seed(f) }, func(a *failingAPI) {
+			a.failAdd = func(r graphann.AddDocumentsRequest) error {
+				order = append(order, "add")
+				return nil
+			}
+		})
+		toolText(t, h, toolStore, map[string]any{"text": newFact, "replaces": 0})
+		if !h.fake.docs[0].deleted || len(order) != 2 {
+			t.Errorf("deleted = %v, adds = %d, want true and 2 (new memory, then copy)", h.fake.docs[0].deleted, len(order))
+		}
+		if h.fake.docs[1].chunks[0] != newFact || !strings.Contains(h.fake.docs[2].chunks[0], oldFact) {
+			t.Errorf("write order: %q then %q, want the new memory first", h.fake.docs[1].chunks[0], h.fake.docs[2].chunks[0])
+		}
+	})
+}
+
+func TestReplaceMarkerLost(t *testing.T) {
+	for _, shape := range replaceShapes {
+		t.Run(shape.name, func(t *testing.T) {
+			h := newFailingHarness(t, func(f *fakeAPI) { f.scores[newFact] = 0.9; shape.seed(f) }, func(a *failingAPI) { a.dropMarker = true })
+			res, err := h.call(t, toolStore, map[string]any{"text": newFact, "replaces": 0})
+			if err != nil || !res.IsError {
+				t.Fatalf("want an error result, got err=%v res=%+v", err, res)
+			}
+			text := resultText(t, res)
+			for _, want := range []string{"new memory is stored", "memory #0 is still active", "memory_forget id=0"} {
+				if !strings.Contains(text, want) {
+					t.Errorf("error lacks %q: %s", want, text)
+				}
+			}
+			if h.fake.docs[0].deleted && !strings.HasPrefix(shape.name, "mem2_") {
+				t.Error("the old record must not be deleted when the marker is lost")
+			}
+			if len(liveWith(h.fake, newFact)) != 1 {
+				t.Error("the new memory must stay stored")
+			}
+		})
+	}
+}
+
+func TestReplaceRejects(t *testing.T) {
+	t.Run("unknown id", func(t *testing.T) {
+		h := storeHarness(t, replaceShapes[1].seed, false)
+		res, _ := h.call(t, toolStore, map[string]any{"text": newFact, "replaces": 99})
+		if !res.IsError || !strings.Contains(resultText(t, res), "no memory with document id 99") || len(h.fake.adds) != 0 {
+			t.Errorf("res = %+v, adds = %d, want an error and no write", res, len(h.fake.adds))
+		}
+	})
+	t.Run("negative id", func(t *testing.T) {
+		h := storeHarness(t, replaceShapes[1].seed, false)
+		res, _ := h.call(t, toolStore, map[string]any{"text": newFact, "replaces": -1})
+		if !res.IsError || len(h.fake.adds) != 0 {
+			t.Errorf("res = %+v, adds = %d, want an error and no write", res, len(h.fake.adds))
+		}
+	})
+	t.Run("same statement as the replaced one", func(t *testing.T) {
+		h := storeHarness(t, replaceShapes[1].seed, false)
+		res, _ := h.call(t, toolStore, map[string]any{"text": strings.ToLower(oldFact) + ".", "replaces": 0})
+		if !res.IsError || !strings.Contains(resultText(t, res), "the new memory says the same as the one it replaces") || len(h.fake.adds) != 0 {
+			t.Errorf("res = %+v, adds = %d, want that error and no write", res, len(h.fake.adds))
+		}
+	})
+	t.Run("a record that is already replaced", func(t *testing.T) {
+		h := storeHarness(t, replaceShapes[0].seed, true)
+		toolText(t, h, toolStore, map[string]any{"text": newFact, "replaces": 0})
+		oldID := -1
+		for i, d := range h.fake.docs {
+			if !d.deleted && strings.Contains(d.chunks[0], oldFact) {
+				oldID = i
+			}
+		}
+		adds := len(h.fake.adds)
+		res, _ := h.call(t, toolStore, map[string]any{"text": "Deploys use Flux on the edge cluster", "replaces": oldID})
+		if !res.IsError || !strings.Contains(resultText(t, res), "already replaced") || len(h.fake.adds) != adds {
+			t.Errorf("res = %+v, want an error and no write", res)
+		}
+	})
+}
+
+func TestReplaceWhenTheNewTextAlreadyExists(t *testing.T) {
+	for _, shape := range replaceShapes {
+		t.Run(shape.name, func(t *testing.T) {
+			h := storeHarness(t, func(f *fakeAPI) {
+				shape.seed(f)
+				seedScored(f, metadataIDPrefix+"x", newFact, 0.9)
+			}, true)
+			adds := len(h.fake.adds)
+			reply := toolText(t, h, toolStore, map[string]any{"text": newFact, "replaces": 0})
+			for _, want := range []string{"already holds this text", "nothing new was stored", "Memory #0 is marked as replaced", "by #1"} {
+				if !strings.Contains(reply, want) {
+					t.Errorf("reply lacks %q:\n%s", want, reply)
+				}
+			}
+			if got := len(h.fake.adds) - adds; got != 1 {
+				t.Errorf("writes = %d, want only the retire write", got)
+			}
+			if len(liveWith(h.fake, newFact)) != 1 {
+				t.Errorf("copies of the new text = %d, want 1", len(liveWith(h.fake, newFact)))
+			}
+			old := liveWith(h.fake, oldFact)
+			if len(old) != 1 || old[0].meta[metaKeySupersededBy] != metadataIDPrefix+"x" {
+				t.Errorf("old record = %+v, want one marked with the id of the existing memory", old)
+			}
+		})
+	}
+}
+
+func TestStoringARetiredStatementAgainGivesAnActiveMemory(t *testing.T) {
+	for _, metadata := range []bool{false, true} {
+		t.Run(fmt.Sprintf("metadata mode %v", metadata), func(t *testing.T) {
+			h := storeHarness(t, replaceShapes[0].seed, metadata)
+			toolText(t, h, toolStore, map[string]any{"text": newFact, "replaces": 0})
+			reply := toolText(t, h, toolStore, map[string]any{"text": oldFact})
+			if strings.Contains(reply, "Skipped") {
+				t.Fatalf("a retired memory must not count as a duplicate:\n%s", reply)
+			}
+			recall := toolText(t, h, toolRecall, map[string]any{"query": "deploys"})
+			if !strings.Contains(recall, oldFact) || !strings.Contains(recall, newFact) {
+				t.Errorf("recall must return both active memories:\n%s", recall)
+			}
+			active := 0
+			for _, d := range liveWith(h.fake, oldFact) {
+				if d.meta[metaKeySupersededBy] == nil {
+					active++
+				}
+			}
+			if active != 1 {
+				t.Errorf("active copies = %d, want 1", active)
+			}
+		})
+	}
+}
+
+func TestReplaceAcceptance(t *testing.T) {
+	const pairs = 20
+	h := storeHarness(t, func(f *fakeAPI) {
+		for i := range pairs {
+			seedScored(f, fmt.Sprintf("mem_old%d", i), fmt.Sprintf("[kind:fact] topic%d uses the old tool%d", i, i), 0.97)
+		}
+		for i := range pairs {
+			seedScored(f, fmt.Sprintf("mem_other%d", i), fmt.Sprintf("unrelated note%d about weather%d", i, i), 0.8)
+		}
+	}, true)
+	for i := range pairs {
+		h.fake.scores[fmt.Sprintf("topic%d now uses the new tool%d", i, i)] = 0.95
+		toolText(t, h, toolStore, map[string]any{"text": fmt.Sprintf("topic%d now uses the new tool%d", i, i), "replaces": i})
+	}
+	marked := 0
+	for _, d := range h.fake.docs {
+		if d.deleted || d.meta[metaKeySupersededBy] == nil {
+			continue
+		}
+		marked++
+		if !strings.Contains(d.chunks[0], "the old tool") {
+			t.Errorf("marker on %q, want only old facts", d.chunks[0])
+		}
+	}
+	if marked != pairs {
+		t.Errorf("marked records = %d, want %d", marked, pairs)
+	}
+	for _, d := range h.fake.docs {
+		if !d.deleted && strings.Contains(d.chunks[0], "unrelated") && d.meta != nil {
+			t.Errorf("unrelated memory %q carries metadata %v", d.chunks[0], d.meta)
+		}
+	}
+	for i := range pairs {
+		recall := toolText(t, h, toolRecall, map[string]any{"query": fmt.Sprintf("topic%d", i), "k": recallMaxK})
+		if !strings.Contains(recall, fmt.Sprintf("topic%d now uses the new tool%d", i, i)) || strings.Contains(recall, fmt.Sprintf("the old tool%d", i)) {
+			t.Errorf("topic %d: recall must return the new fact and not the old one:\n%s", i, recall)
+		}
+	}
+	if got := len(liveWith(h.fake, "unrelated")); got != pairs {
+		t.Errorf("unrelated memories = %d, want %d", got, pairs)
+	}
+}
+
+func TestStoreRequestCounts(t *testing.T) {
+	counts := func(f *fakeAPI) map[string]int {
+		out := requestsOf(f)
+		out["Search"], out["AddDocuments"], out["DeleteDocument"] = len(f.searches), len(f.adds), f.calls["DeleteDocument"]
+		return out
+	}
+	cases := []struct {
+		seed     func(*fakeAPI)
+		args     map[string]any
+		want     map[string]int
+		name     string
+		metadata bool
+	}{
+		// Release v0.10.9: one duplicate probe and one write.
+		{nil, map[string]any{"text": newFact},
+			map[string]int{"Search": 1, "AddDocuments": 1, "GetDocument": 0, "GetLiveStats": 0, "LookupEntry": 0, "DeleteDocument": 0}, "plain store, prefix format", false},
+		{replaceShapes[0].seed, map[string]any{"text": newFact, "replaces": 0},
+			map[string]int{"Search": 1, "AddDocuments": 2, "GetDocument": 1, "GetLiveStats": 0, "LookupEntry": 2, "DeleteDocument": 0}, "replace of a mem2_ record", false},
+		{replaceShapes[1].seed, map[string]any{"text": newFact, "replaces": 0},
+			map[string]int{"Search": 1, "AddDocuments": 2, "GetDocument": 1, "GetLiveStats": 0, "LookupEntry": 1, "DeleteDocument": 1}, "replace of a legacy mem_ record", false},
+		{replaceShapes[2].seed, map[string]any{"text": newFact, "replaces": 0},
+			map[string]int{"Search": 1, "AddDocuments": 2, "GetDocument": 1, "GetLiveStats": 0, "LookupEntry": 1, "DeleteDocument": 1}, "replace of a record without external id", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := storeHarness(t, c.seed, c.metadata)
+			toolText(t, h, toolStore, c.args)
+			if got := counts(h.fake); !reflect.DeepEqual(got, c.want) {
+				t.Errorf("requests = %v, want %v", got, c.want)
+			}
+			if k := h.fake.searches[0].K; k != dedupProbeK {
+				t.Errorf("probe k = %d, want %d", k, dedupProbeK)
+			}
+		})
+	}
+}
