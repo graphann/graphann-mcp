@@ -1,8 +1,10 @@
 package main
 
 import (
+	"reflect"
 	"slices"
 	"testing"
+	"time"
 )
 
 func TestSlugify(t *testing.T) {
@@ -102,6 +104,39 @@ func TestParseMemoryText(t *testing.T) {
 			}
 			if want := stripTagPrefix(c.in); body != want {
 				t.Errorf("body = %q, want stripTagPrefix %q", body, want)
+			}
+		})
+	}
+}
+
+func TestDecodeMemoryMeta(t *testing.T) {
+	created := time.Date(2026, 12, 10, 8, 30, 0, 0, time.UTC)
+	full := map[string]any{"mem_format": float64(2), "kind": "fact", "tags": []any{"a", "b"}, "source": "chat", "created_at": "2026-12-10T08:30:00Z"}
+	cases := []struct {
+		want *memoryMeta
+		in   any
+		name string
+	}{
+		{&memoryMeta{Kind: "fact", Tags: []string{"a", "b"}, Source: "chat", Created: created}, full, "all keys"},
+		{&memoryMeta{}, map[string]any{"mem_format": float64(2)}, "marker only"},
+		{&memoryMeta{Created: created}, map[string]any{"mem_format": float64(2), "created_at": "2026-12-10T10:30:00+02:00"}, "offset date is read as UTC"},
+		{&memoryMeta{}, map[string]any{"mem_format": float64(2), "created_at": "yesterday"}, "bad date leaves it unset"},
+		{&memoryMeta{Tags: []string{"a"}}, map[string]any{"mem_format": float64(2), "tags": []any{"a", 3, nil}}, "non-string tags are skipped"},
+		{&memoryMeta{Source: "a b"}, map[string]any{"mem_format": float64(2), "source": "a\nb"}, "newline in source becomes a space"},
+		{nil, map[string]any{"kind": "fact", "created_at": "2026-12-10T08:30:00Z"}, "no marker"},
+		{nil, map[string]any{"mem_format": float64(3), "kind": "fact"}, "other format"},
+		{nil, map[string]any{"mem_format": "2"}, "marker of the wrong type"},
+		{nil, "x", "not a map"},
+		{nil, nil, "nil"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, ok := decodeMemoryMeta(c.in)
+			if ok != (c.want != nil) {
+				t.Fatalf("ok = %v, want %v", ok, c.want != nil)
+			}
+			if c.want != nil && !reflect.DeepEqual(got, c.want) {
+				t.Errorf("meta = %+v, want %+v", got, c.want)
 			}
 		})
 	}

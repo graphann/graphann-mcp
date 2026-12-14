@@ -25,11 +25,36 @@ type graphAPI interface {
 	GetLiveStats(ctx context.Context, tenantID, indexID string) (*graphann.LiveStatsResponse, error)
 }
 
+// entryLookup reads one document with its metadata by external id. A document read by numeric id
+// returns no metadata, so this is the only way to get it for one memory.
+type entryLookup interface {
+	LookupEntry(ctx context.Context, tenantID, indexID, externalID string) (*graphann.ListDocumentEntry, error)
+}
+
+// sdkLookup serves entryLookup from the client, through a document list with the external id as
+// the prefix. It returns the entry whose id equals the prefix, or nil.
+type sdkLookup struct{ c *graphann.Client }
+
+func (l sdkLookup) LookupEntry(ctx context.Context, tenantID, indexID, ext string) (*graphann.ListDocumentEntry, error) {
+	it := l.c.ListDocuments(ctx, tenantID, indexID, graphann.ListDocumentsRequest{Prefix: ext, Limit: lookupPageSize})
+	for it.Next(ctx) {
+		if e := it.Item(); e.ID == ext {
+			return &e, nil
+		}
+	}
+	return nil, it.Err()
+}
+
+// lookupPageSize is how many entries one lookup page asks for. An external id is a full prefix, so
+// one page holds the match.
+const lookupPageSize = 5
+
 // Memory holds the API client plus the resolved server-side tenant/index
 // IDs for the current process. Bootstrap runs lazily under a mutex and is
 // retried on the next call after a failure.
 type Memory struct {
 	Client     graphAPI
+	lookup     entryLookup
 	resolve    func(context.Context) (projectIndex, error)
 	TenantSlug string
 	IndexSlug  string
@@ -48,10 +73,23 @@ type Memory struct {
 func NewMemory(api graphAPI, tenantSlug, indexSlug string) *Memory {
 	return &Memory{
 		Client:     api,
+		lookup:     lookupFor(api),
 		TenantSlug: tenantSlug,
 		IndexSlug:  indexSlug,
 		indexDesc:  "per-project Claude Code memory index",
 	}
+}
+
+// lookupFor returns the metadata lookup of api: its own, or the client's list call. It returns nil
+// when api has neither, and a metadata read then leaves the fields out.
+func lookupFor(api graphAPI) entryLookup {
+	switch a := api.(type) {
+	case entryLookup:
+		return a
+	case *graphann.Client:
+		return sdkLookup{a}
+	}
+	return nil
 }
 
 // NewProjectMemory builds a Memory for an already resolved project.

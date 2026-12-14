@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -50,6 +52,8 @@ const (
 	// group a memory's chunks and start a related search from it.
 	memoryIDPrefix = "mem_"
 	memoryIDBytes  = 16
+	// metaLookupParallel bounds the metadata lookups of one memory_list_recent call.
+	metaLookupParallel = 8
 	// relatedDiversity spreads a two-hop walk over different neighbours. On a GraphANN
 	// index with near-duplicate documents, walks returned no new documents below 0.5.
 	relatedDiversity = 0.5
@@ -92,7 +96,9 @@ func (c recallConfig) opts() queryOpts {
 
 // Hit is one search result with its document coordinates decoded.
 type Hit struct {
-	Created    time.Time
+	Created time.Time
+	// Meta is set when the memory was written in metadata mode.
+	Meta       *memoryMeta
 	ChunkID    string
 	Text       string
 	Scope      string
@@ -110,12 +116,28 @@ func toHit(r graphann.SearchResult) Hit {
 		h.Rerank, h.HasRerank = float64(*r.RerankScore), true
 	}
 	h.DocID, h.HasDoc = docIDFromMetadata(r.Metadata)
+	h.setMeta(decodeMemoryMeta(r.Metadata))
 	if m, ok := r.Metadata.(map[string]any); ok {
 		if ci, ok := m["chunk_index"].(float64); ok {
 			h.ChunkIndex = int(ci)
 		}
 	}
 	return h
+}
+
+// setMeta records the metadata of a metadata-mode memory. A missing one leaves the hit in prefix format.
+func (h *Hit) setMeta(meta *memoryMeta, ok bool) {
+	if ok {
+		h.Meta, h.Created = meta, meta.Created
+	}
+}
+
+// body returns the memory text without any storage prefix.
+func (h Hit) body() string {
+	if h.Meta != nil {
+		return h.Text
+	}
+	return stripTagPrefix(h.Text)
 }
 
 // collapseByDoc keeps the best-scoring chunk of each document, preserving
@@ -240,7 +262,7 @@ func (m *Memory) findDuplicate(ctx context.Context, text string) (Hit, bool) {
 		return Hit{}, false
 	}
 	for _, h := range hits {
-		if h.Score >= dedupThreshold && sameStatement(text, stripTagPrefix(h.Text)) {
+		if h.Score >= dedupThreshold && sameStatement(text, h.body()) {
 			return h, true
 		}
 	}
@@ -337,7 +359,27 @@ func (m *Memory) Get(ctx context.Context, id int) (Hit, error) {
 	if err != nil {
 		return Hit{}, fmt.Errorf("get: lookup failed: %w", err)
 	}
-	return Hit{DocID: id, HasDoc: true, Text: joinChunks(doc.Chunks)}, nil
+	h := Hit{DocID: id, HasDoc: true, Text: joinChunks(doc.Chunks)}
+	h.setMeta(m.metaOf(ctx, doc.ExternalID))
+	return h, nil
+}
+
+// metaOf returns the metadata of the memory with external id ext. A document read returns none,
+// so it takes one lookup by id. A memory without an external id is in prefix format, and a failed
+// lookup leaves the fields out; it is logged without memory text.
+func (m *Memory) metaOf(ctx context.Context, ext string) (*memoryMeta, bool) {
+	if ext == "" || m.lookup == nil {
+		return nil, false
+	}
+	entry, err := m.lookup.LookupEntry(ctx, m.TenantID, m.IndexID, ext)
+	if err != nil {
+		log.Printf("metadata lookup failed: %v", err)
+		return nil, false
+	}
+	if entry == nil {
+		return nil, false
+	}
+	return decodeMemoryMeta(entry.Metadata)
 }
 
 func (m *Memory) forgetByID(ctx context.Context, id int) (ForgetResult, error) {
@@ -364,6 +406,7 @@ func (m *Memory) deleteDoc(ctx context.Context, h Hit) (ForgetResult, error) {
 
 // RecentItem is one memory returned by ListRecent.
 type RecentItem struct {
+	Meta  *memoryMeta
 	Text  string
 	DocID int
 }
@@ -382,6 +425,7 @@ func (m *Memory) ListRecent(ctx context.Context, k int) (items []RecentItem, tot
 	}
 	maxLookups := max(k*recentLookupFactor, recentMinLookups)
 	lookups := 0
+	var exts []string
 	for id := stats.Documents - 1; id >= 0 && len(items) < k && lookups < maxLookups; id-- {
 		lookups++
 		doc, derr := m.Client.GetDocument(ctx, m.TenantID, m.IndexID, id)
@@ -389,8 +433,29 @@ func (m *Memory) ListRecent(ctx context.Context, k int) (items []RecentItem, tot
 			continue // deleted or transient: keep walking
 		}
 		items = append(items, RecentItem{DocID: id, Text: joinChunks(doc.Chunks)})
+		exts = append(exts, doc.ExternalID)
 	}
+	m.attachMeta(ctx, items, exts)
 	return items, stats.Documents, nil
+}
+
+// attachMeta looks up the metadata of items, whose external ids are exts, with a bounded number of
+// parallel requests.
+func (m *Memory) attachMeta(ctx context.Context, items []RecentItem, exts []string) {
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, metaLookupParallel)
+	for i := range items {
+		if exts[i] == "" {
+			continue
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer func() { <-sem; wg.Done() }()
+			items[i].Meta, _ = m.metaOf(ctx, exts[i])
+		}()
+	}
+	wg.Wait()
 }
 
 func joinChunks(chunks []graphann.DocumentChunk) string {

@@ -7,7 +7,63 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
+
+// Metadata keys of a memory written in metadata mode. The marker value tells the reader that
+// the text is clean and the metadata holds the fields.
+const (
+	metaKeyKind    = "kind"
+	metaKeyTags    = "tags"
+	metaKeySource  = "source"
+	metaKeyCreated = "created_at"
+	metaKeyFormat  = "mem_format"
+	// metadataFormat is the value of mem_format. Format 1 is the text prefix, which has no marker.
+	metadataFormat = 2
+)
+
+// memoryMeta holds the fields of a metadata-mode memory.
+type memoryMeta struct {
+	Created time.Time
+	Kind    string
+	Source  string
+	Tags    []string
+}
+
+// decodeMemoryMeta reads the metadata a server returned for a memory. It reports false when the
+// marker is absent, so the caller falls back to the text prefix.
+func decodeMemoryMeta(md any) (*memoryMeta, bool) {
+	m, ok := md.(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	if v, ok := m[metaKeyFormat].(float64); !ok || v != metadataFormat {
+		return nil, false
+	}
+	out := &memoryMeta{}
+	out.Kind, _ = m[metaKeyKind].(string)
+	if s, ok := m[metaKeySource].(string); ok {
+		out.Source = oneLine(s)
+	}
+	if raw, ok := m[metaKeyTags].([]any); ok {
+		for _, t := range raw {
+			if s, ok := t.(string); ok {
+				out.Tags = append(out.Tags, s)
+			}
+		}
+	}
+	if s, ok := m[metaKeyCreated].(string); ok {
+		if t, err := time.Parse(time.RFC3339, s); err == nil {
+			out.Created = t.UTC()
+		}
+	}
+	return out, true
+}
+
+// oneLine keeps a metadata value on a single output line.
+func oneLine(s string) string {
+	return strings.TrimSpace(strings.NewReplacer("\r", " ", "\n", " ").Replace(s))
+}
 
 // nonSlugRe matches any run of characters that are not safe for a GraphANN
 // tenant/index identifier. Anything matching is collapsed to a single '-'.

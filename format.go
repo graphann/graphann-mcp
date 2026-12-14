@@ -125,9 +125,17 @@ func cutMarker(h Hit, shown, total int) string {
 	return fmt.Sprintf("[cut: %d of %d chars; full text: %s id=%d]", shown, total, getToolName, h.DocID)
 }
 
+// fields returns the kind, tags, source and text of a memory in either format.
+func (h Hit) fields() (kind string, tags []string, source, body string) {
+	if h.Meta != nil {
+		return h.Meta.Kind, h.Meta.Tags, h.Meta.Source, h.Text
+	}
+	return parseMemoryText(h.Text)
+}
+
 // entry renders one memory: its label, metadata and text. Extra segments come first in the metadata.
 func entry(h Hit, limit int, extra ...string) string {
-	kind, tags, source, body := parseMemoryText(h.Text)
+	kind, tags, source, body := h.fields()
 	scope := h.Scope
 	if scope == "" {
 		scope = scopeProject
@@ -204,7 +212,11 @@ func (f *formatter) related(id int, res RelatedResult) (string, error) {
 }
 
 // hit adapts a recent item to the common memory shape.
-func (it RecentItem) hit() Hit { return Hit{DocID: it.DocID, HasDoc: true, Text: it.Text} }
+func (it RecentItem) hit() Hit {
+	h := Hit{DocID: it.DocID, HasDoc: true, Text: it.Text}
+	h.setMeta(it.Meta, it.Meta != nil)
+	return h
+}
 
 func (f *formatter) recent(items []RecentItem, total int) (string, error) {
 	var b strings.Builder

@@ -46,7 +46,7 @@ var allToolNames = []string{toolStore, toolSearch, toolRecall, toolForget, toolR
 // failingAPI wraps the fake and fails the calls whose error field is set.
 type failingAPI struct {
 	*fakeAPI
-	searchErr, addErr, statsErr, getDocErr error
+	searchErr, addErr, statsErr, getDocErr, lookupErr error
 }
 
 func (f *failingAPI) Search(ctx context.Context, t, i string, r graphann.SearchRequest) (*graphann.SearchResponse, error) {
@@ -61,6 +61,13 @@ func (f *failingAPI) AddDocuments(ctx context.Context, t, i string, r graphann.A
 		return nil, f.addErr
 	}
 	return f.fakeAPI.AddDocuments(ctx, t, i, r)
+}
+
+func (f *failingAPI) LookupEntry(ctx context.Context, t, i, ext string) (*graphann.ListDocumentEntry, error) {
+	if f.lookupErr != nil {
+		return nil, f.lookupErr
+	}
+	return f.fakeAPI.LookupEntry(ctx, t, i, ext)
 }
 
 func (f *failingAPI) GetLiveStats(ctx context.Context, t, i string) (*graphann.LiveStatsResponse, error) {
@@ -1145,4 +1152,146 @@ func TestOtherToolsKeepTheirRules(t *testing.T) {
 		name: "store probes for a duplicate without rerank", seed: seed,
 		args: map[string]any{"text": "a brand new fact"}, contains: []string{"Stored memory"}, check: noRerank,
 	}})
+}
+
+// metaDoc builds the metadata of a record written in metadata mode.
+func metaDoc(created string, extra map[string]any) map[string]any {
+	md := map[string]any{metaKeyFormat: float64(metadataFormat), metaKeyCreated: created}
+	for k, v := range extra {
+		md[k] = v
+	}
+	return md
+}
+
+// seedMeta seeds a metadata-mode document with a forced score.
+func seedMeta(f *fakeAPI, ext, text string, score float32, md map[string]any) int {
+	id := seedScored(f, ext, text, score)
+	f.docs[id].meta = md
+	return id
+}
+
+const (
+	mixedMetaFull    = 0 // metadata mode, kind, tags, source and a date
+	mixedMetaBare    = 1 // metadata mode, text that looks like a prefix, date only
+	mixedLegacyExt   = 2 // prefix text with a mem_ external id
+	mixedLegacyNoExt = 3 // prefix text without an external id
+)
+
+// mixedLines are the lines an agent sees for the mixed index, with the score segment first when scored.
+var mixedLines = []struct {
+	meta, body string
+	score      float32
+}{
+	{"date:2026-12-10 kind:decision tags:ci,deploy source:chat", "Deploys use ArgoCD", 0.90},
+	{"date:2026-12-01", "[source:foo] bar", 0.85},
+	{"date:undated kind:fact source:chat", "Cluster runs Talos", 0.80},
+	{"date:undated kind:todo", "Rotate keys", 0.78},
+}
+
+func mixedLine(i int, scored bool) string {
+	l := mixedLines[i]
+	segs := ""
+	if scored {
+		segs = fmt.Sprintf("score:%.3f ", l.score)
+	}
+	return fmt.Sprintf("(#%d) [%sscope:project %s] %s", i, segs, l.meta, l.body)
+}
+
+func seedMixed(f *fakeAPI) {
+	seedMeta(f, "mem_m1", "Deploys use ArgoCD", 0.90, metaDoc("2026-12-10T08:30:00Z", map[string]any{
+		metaKeyKind: "decision", metaKeyTags: []any{"ci", "deploy"}, metaKeySource: "chat"}))
+	seedMeta(f, "mem_m2", "[source:foo] bar", 0.85, metaDoc("2026-12-01T00:00:00Z", nil))
+	seedScored(f, "mem_old", "[kind:fact source:chat] Cluster runs Talos", 0.80)
+	seedScored(f, "", "[kind:todo] Rotate keys", 0.78)
+}
+
+func TestMixedIndexReadsBothFormats(t *testing.T) {
+	const all = 4
+	for _, tool := range []string{toolRecall, toolSearch} {
+		t.Run(tool, func(t *testing.T) {
+			h := newHarness(t, seedMixed)
+			res, err := h.call(t, tool, map[string]any{"query": "anything", "k": all})
+			if err != nil || res.IsError {
+				t.Fatalf("%s: err=%v res=%+v", tool, err, res)
+			}
+			text := resultText(t, res)
+			for i := range mixedLines {
+				if want := mixedLine(i, true) + "\n"; !strings.Contains(text, want) {
+					t.Errorf("missing %q\n%s", want, text)
+				}
+			}
+		})
+	}
+	t.Run("list_recent", func(t *testing.T) {
+		h := newHarness(t, seedMixed)
+		res, err := h.call(t, toolListRecent, nil)
+		if err != nil || res.IsError {
+			t.Fatalf("list_recent: err=%v res=%+v", err, res)
+		}
+		text := resultText(t, res)
+		for i := range mixedLines {
+			if want := mixedLine(i, false) + "\n"; !strings.Contains(text, want) {
+				t.Errorf("missing %q\n%s", want, text)
+			}
+		}
+	})
+	t.Run("related", func(t *testing.T) {
+		h := newHarness(t, seedMixed)
+		res, err := h.call(t, toolRelated, map[string]any{"id": mixedLegacyExt, "k": all})
+		if err != nil || res.IsError {
+			t.Fatalf("related: err=%v res=%+v", err, res)
+		}
+		text := resultText(t, res)
+		for _, i := range []int{mixedMetaFull, mixedMetaBare, mixedLegacyNoExt} {
+			if want := mixedLine(i, true) + "\n"; !strings.Contains(text, want) {
+				t.Errorf("missing %q\n%s", want, text)
+			}
+		}
+	})
+	for i := range mixedLines {
+		t.Run(fmt.Sprintf("get #%d", i), func(t *testing.T) {
+			h := newHarness(t, seedMixed)
+			res, err := h.call(t, toolGet, map[string]any{"id": i})
+			if err != nil || res.IsError {
+				t.Fatalf("get: err=%v res=%+v", err, res)
+			}
+			if want := mixedLine(i, false) + "\n"; !strings.Contains(resultText(t, res), want) {
+				t.Errorf("missing %q\n%s", want, resultText(t, res))
+			}
+		})
+	}
+}
+
+func TestGetLooksUpMetadataWithOneExtraRequest(t *testing.T) {
+	cases := []struct {
+		name        string
+		id          int
+		wantLookups int
+	}{
+		{"metadata record", mixedMetaFull, 1},
+		{"legacy record with external id", mixedLegacyExt, 1},
+		{"legacy record without external id", mixedLegacyNoExt, 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t, seedMixed)
+			if _, err := h.call(t, toolGet, map[string]any{"id": c.id}); err != nil {
+				t.Fatal(err)
+			}
+			if h.fake.lookups != c.wantLookups {
+				t.Errorf("lookups = %d, want %d", h.fake.lookups, c.wantLookups)
+			}
+		})
+	}
+}
+
+func TestGetKeepsTextWhenMetadataLookupFails(t *testing.T) {
+	h := newFailingHarness(t, seedMixed, func(a *failingAPI) { a.lookupErr = errors.New("boom") })
+	res, err := h.call(t, toolGet, map[string]any{"id": mixedMetaFull})
+	if err != nil || res.IsError {
+		t.Fatalf("get: err=%v res=%+v", err, res)
+	}
+	if text := resultText(t, res); !strings.Contains(text, "Deploys use ArgoCD") || !strings.Contains(text, "date:undated") {
+		t.Errorf("want the text with an honest gap, got:\n%s", text)
+	}
 }
