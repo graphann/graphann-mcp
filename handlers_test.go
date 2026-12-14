@@ -1323,27 +1323,20 @@ func TestReadsCostNothingExtraForLegacyRecords(t *testing.T) {
 		}
 	}
 	cases := []struct {
-		name string
 		seed func(*fakeAPI)
-		tool string
 		args map[string]any
 		want map[string]int
+		name string
+		tool string
 	}{
 		// Release v0.8.21 made one stats request and one document read per record.
-		{"list_recent over 5 legacy mem_ records", seedN(memoryIDPrefix, false), toolListRecent, map[string]any{"k": 5},
-			map[string]int{"GetLiveStats": 1, "GetDocument": 5, "LookupEntry": 0}},
-		{"list_recent over 5 records without external id", seedN("", false), toolListRecent, map[string]any{"k": 5},
-			map[string]int{"GetLiveStats": 1, "GetDocument": 5, "LookupEntry": 0}},
-		{"list_recent over 3 mem2_ records", seedN(metadataIDPrefix, true), toolListRecent, map[string]any{"k": 3},
-			map[string]int{"GetLiveStats": 1, "GetDocument": 3, "LookupEntry": 3}},
-		{"get of a legacy record", seedN(memoryIDPrefix, false), toolGet, map[string]any{"id": 2},
-			map[string]int{"GetLiveStats": 0, "GetDocument": 1, "LookupEntry": 0}},
-		{"get of a mem2_ record", seedN(metadataIDPrefix, true), toolGet, map[string]any{"id": 2},
-			map[string]int{"GetLiveStats": 0, "GetDocument": 1, "LookupEntry": 1}},
-		{"forget by id of a legacy record", seedN(memoryIDPrefix, false), toolForget, map[string]any{"id": 2},
-			map[string]int{"GetLiveStats": 0, "GetDocument": 1, "LookupEntry": 0}},
-		{"forget by id of a mem2_ record", seedN(metadataIDPrefix, true), toolForget, map[string]any{"id": 2},
-			map[string]int{"GetLiveStats": 0, "GetDocument": 1, "LookupEntry": 1}},
+		{seedN(memoryIDPrefix, false), map[string]any{"k": 5}, map[string]int{"GetLiveStats": 1, "GetDocument": 5, "LookupEntry": 0}, "list_recent over 5 legacy mem_ records", toolListRecent},
+		{seedN("", false), map[string]any{"k": 5}, map[string]int{"GetLiveStats": 1, "GetDocument": 5, "LookupEntry": 0}, "list_recent over 5 records without external id", toolListRecent},
+		{seedN(metadataIDPrefix, true), map[string]any{"k": 3}, map[string]int{"GetLiveStats": 1, "GetDocument": 3, "LookupEntry": 3}, "list_recent over 3 mem2_ records", toolListRecent},
+		{seedN(memoryIDPrefix, false), map[string]any{"id": 2}, map[string]int{"GetLiveStats": 0, "GetDocument": 1, "LookupEntry": 0}, "get of a legacy record", toolGet},
+		{seedN(metadataIDPrefix, true), map[string]any{"id": 2}, map[string]int{"GetLiveStats": 0, "GetDocument": 1, "LookupEntry": 1}, "get of a mem2_ record", toolGet},
+		{seedN(memoryIDPrefix, false), map[string]any{"id": 2}, map[string]int{"GetLiveStats": 0, "GetDocument": 1, "LookupEntry": 0}, "forget by id of a legacy record", toolForget},
+		{seedN(metadataIDPrefix, true), map[string]any{"id": 2}, map[string]int{"GetLiveStats": 0, "GetDocument": 1, "LookupEntry": 1}, "forget by id of a mem2_ record", toolForget},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
