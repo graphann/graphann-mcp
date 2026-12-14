@@ -412,7 +412,7 @@ Each new memory gets an external id (`mem_…` in the prefix format, `mem2_…` 
 |----------|------|----------|---------|
 | `id` | integer | yes | The document id. |
 
-Get returns the full text of one memory, never cut, in the same data block. An unknown id returns an error. GraphANN stores a long text as chunks of about 400 bytes that overlap by 49 bytes and carry byte offsets into the stored text. Get removes the overlap by offset and returns the stored text exactly, with its white space (`experiments.md`, "Chunks of a long memory"). If a document has chunks without usable offsets, Get joins the chunks with a space and adds the line "The text is rebuilt from chunks, and its white space can differ from what was stored."
+Get returns the full text of one memory, never cut, in the same data block. An unknown id returns an error. GraphANN stores a long text as chunks of about 400 bytes that overlap by 49 bytes and carry byte offsets into the stored text. Get removes the overlap by offset and returns the stored text exactly, with its white space (see "How GraphANN chunks a long memory"). If a document has chunks without usable offsets, Get joins the chunks with a space and adds the line "The text is rebuilt from chunks, and its white space can differ from what was stored."
 
 ### memory_forget
 
@@ -448,6 +448,21 @@ Each project has its own index, and a rule that holds for every project would ot
 - **Output.** A block that holds a shared result says in its header: "A shared memory was stored from a different project. It can be wrong for this project." Shared results stay inside the data block like all stored text.
 - **Forget.** The server deletes a shared memory only with `scope: shared` and an `id`. A query with `scope: shared` lists candidates and deletes nothing. The reply and the tool description warn that every project of the user loses a deleted shared memory.
 - **Cost.** A shared memory that scores above the floor is returned beside the project results, even for a query that the project cannot answer. In the evaluation run, 8 of 118 recall results of project queries were shared memories (`experiments.md`, "Shared memory").
+
+### How GraphANN chunks a long memory
+
+A probe (`GRAPHANN_CHUNKS=1 go test -run 'TestChunkProbe$' -v .`) stores one long memory in each storage format of a throwaway tenant and reads it back. It ran twice on 2026-12-14, with ASCII text (2,464 bytes) and with multi-byte characters (about 2,430 bytes), and showed the same chunking:
+
+| item | result |
+|------|--------|
+| chunks | 6 or 7, of about 400 to 455 bytes each (the first chunk is shorter) |
+| overlap | each chunk starts 49 bytes before the end of the one before |
+| chunks concatenated with no separator | not equal to the stored text, because of the overlap |
+| offsets | `Start` and `End` are byte offsets into the stored text, in both formats |
+| `text[Start:End]` | equal to the chunk, with bytes; not equal with characters when the text has multi-byte characters |
+| content lost | none: the chunks cover the whole text, white space included |
+
+In the prefix format the stored text includes the prefix, so the first chunk holds it. The metadata format needs no second copy of the text. The numbers are small: one memory of each kind, two runs.
 
 ## How storage and retrieval behave
 

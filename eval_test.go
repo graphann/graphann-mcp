@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"text/tabwriter"
@@ -1342,5 +1343,142 @@ func TestPairLines(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("lines = %q, want %q", got, want)
+	}
+}
+
+func TestChunkReport(t *testing.T) {
+	stored := "alpha  beta\n\ngamma\t delta  \nepsilon"
+	t.Run("chunks that concatenate exactly, with byte offsets", func(t *testing.T) {
+		chunks := []graphann.DocumentChunk{
+			{Text: stored[:10], Start: 0, End: 10},
+			{Text: stored[10:], Start: 10, End: len(stored)},
+		}
+		got := chunkReport(stored, chunks)
+		want := "chunks=2 lengths=10,25 offsets=true overlap=false concat_exact=true byte_offsets_exact=true rune_offsets_exact=true stored_bytes=35 stored_runes=35"
+		if len(got) != 1 || got[0] != want {
+			t.Errorf("report = %q, want %q", got, want)
+		}
+	})
+	t.Run("overlapping chunks do not concatenate", func(t *testing.T) {
+		chunks := []graphann.DocumentChunk{
+			{Text: stored[:15], Start: 0, End: 15},
+			{Text: stored[10:], Start: 10, End: len(stored)},
+		}
+		got := chunkReport(stored, chunks)[0]
+		if !strings.Contains(got, "overlap=true") || !strings.Contains(got, "concat_exact=false") || !strings.Contains(got, "byte_offsets_exact=true") {
+			t.Errorf("report = %q", got)
+		}
+	})
+	t.Run("no offsets and trimmed white space", func(t *testing.T) {
+		chunks := []graphann.DocumentChunk{{Text: "alpha  beta"}, {Text: "gamma\t delta"}}
+		got := chunkReport(stored, chunks)[0]
+		if !strings.Contains(got, "offsets=false") || !strings.Contains(got, "concat_exact=false") || !strings.Contains(got, "byte_offsets_exact=false") {
+			t.Errorf("report = %q", got)
+		}
+	})
+}
+
+func TestChunkReportTellsBytesFromRunes(t *testing.T) {
+	stored := "café — 日本語 and more text"
+	r := []rune(stored)
+	byRunes := []graphann.DocumentChunk{{Text: string(r[:8]), Start: 0, End: 8}, {Text: string(r[8:]), Start: 8, End: len(r)}}
+	got := chunkReport(stored, byRunes)[0]
+	if !strings.Contains(got, "byte_offsets_exact=false") || !strings.Contains(got, "rune_offsets_exact=true") || !strings.Contains(got, "concat_exact=true") {
+		t.Errorf("report = %q", got)
+	}
+}
+
+func TestChunkProbeText(t *testing.T) {
+	text := chunkProbeText()
+	if n := len(text); n < 2400 || n > 2700 {
+		t.Errorf("length = %d, want about 2500", n)
+	}
+	for _, want := range []string{"  ", "\n\n", "\t", " \n"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("text lacks %q", want)
+		}
+	}
+	if text != strings.TrimSpace(text) {
+		t.Error("the text must not start or end with white space, because Store trims it")
+	}
+}
+
+// chunkProbeText is a memory of about 2,500 characters with white space that a rebuild could change:
+// double spaces, a blank line, a tab and trailing spaces on a line.
+func chunkProbeText() string {
+	var b strings.Builder
+	for i := range 12 {
+		fmt.Fprintf(&b, "Paragraph %d  states a rule  about deploys — café naïve 日本語.\tIt has a tab and a trailing space. \n", i)
+		b.WriteString("The next sentence follows the line break and keeps going so that the paragraph is long enough.\n\n")
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// chunkReport describes how the chunks of a document relate to the text that was stored.
+func chunkReport(stored string, chunks []graphann.DocumentChunk) []string {
+	var lengths []string
+	var concat strings.Builder
+	offsets, overlap, offsetsExact, runesExact := false, false, len(chunks) > 0, len(chunks) > 0
+	prevEnd := 0
+	for i, c := range chunks {
+		lengths = append(lengths, strconv.Itoa(len(c.Text)))
+		concat.WriteString(c.Text)
+		if c.End > 0 {
+			offsets = true
+		}
+		if i > 0 && c.Start < prevEnd {
+			overlap = true
+		}
+		prevEnd = c.End
+		if c.Start < 0 || c.End > len(stored) || c.Start > c.End || stored[c.Start:c.End] != c.Text {
+			offsetsExact = false
+		}
+		if r := []rune(stored); c.Start < 0 || c.End > len(r) || c.Start > c.End || string(r[c.Start:c.End]) != c.Text {
+			runesExact = false
+		}
+	}
+	return []string{fmt.Sprintf("chunks=%d lengths=%s offsets=%t overlap=%t concat_exact=%t byte_offsets_exact=%t rune_offsets_exact=%t stored_bytes=%d stored_runes=%d",
+		len(chunks), strings.Join(lengths, ","), offsets, overlap, concat.String() == stored, offsetsExact && offsets, runesExact && offsets, len(stored), len([]rune(stored)))}
+}
+
+// TestChunkProbe stores one long memory in each storage format and prints how the server chunks it.
+// It runs only with GRAPHANN_CHUNKS=1.
+func TestChunkProbe(t *testing.T) {
+	if os.Getenv("GRAPHANN_CHUNKS") == "" {
+		t.Skip("set GRAPHANN_CHUNKS=1 to run the live chunk probe")
+	}
+	ctx := context.Background()
+	sdk, err := graphann.NewClient(graphann.WithBaseURL(envOr("GRAPHANN_URL", defaultGraphANNURL)), graphann.WithRetryPolicy(evalRetry()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	slug := fmt.Sprintf("%s%d", evalTenantPrefix, time.Now().UnixNano())
+	text := chunkProbeText()
+	for _, format := range []struct {
+		name     string
+		metadata bool
+	}{{"prefix", false}, {"metadata", true}} {
+		m := NewMemory(sdk, slug, "chunks-"+format.name).WithMetadataMode(format.metadata)
+		if err := m.Ensure(ctx); err != nil {
+			t.Fatalf("ensure: %v (tenant %q may exist)", err, slug)
+		}
+		if format.name == "prefix" {
+			deleteTenantOnCleanup(t, sdk, slug, m.TenantID, evalTenantPrefix)
+		}
+		if _, err := m.Store(ctx, StoreArgs{Text: text, Kind: "fact"}); err != nil {
+			t.Fatalf("store %s: %v", format.name, err)
+		}
+		stored := text
+		if !format.metadata {
+			stored = encodeMemoryText("fact", nil, "", text)
+		}
+		doc, err := sdk.GetDocument(ctx, m.TenantID, m.IndexID, 0)
+		if err != nil {
+			t.Fatalf("get %s: %v", format.name, err)
+		}
+		fmt.Printf("CHUNKS format=%s %s\n", format.name, chunkReport(stored, doc.Chunks)[0])
+		for _, c := range doc.Chunks {
+			fmt.Printf("CHUNKS format=%s chunk=%d start=%d end=%d text_len=%d\n", format.name, c.ChunkIndex, c.Start, c.End, len(c.Text))
+		}
 	}
 }
