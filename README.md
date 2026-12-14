@@ -21,6 +21,7 @@ Each project gets its own index. Each user gets their own tenant. Both are creat
 - [Develop and test](#develop-and-test)
 - [Check the recall thresholds after a server upgrade](#check-the-recall-thresholds-after-a-server-upgrade)
 - [Troubleshooting](#troubleshooting)
+- [Licence](#licence)
 
 ## Requirements
 
@@ -397,3 +398,7 @@ Do not tune on a holdout part.
 | `memory_forget` lists candidates and deletes nothing. | A query never deletes. Call it again with the `id` from the list. |
 | `memory_store` reports "Skipped". | An equivalent memory exists. The message shows its id. |
 | Memory is missing after you move or rename a project. | A repository with a remote `origin` keeps its index. Without a remote, the index follows the path of the repository. Set `GRAPHANN_INDEX` to the old index name; the startup log of the old location shows it. |
+
+## Licence
+
+Commercial. See [`LICENSE`](./LICENSE). The software is proprietary, and you need a commercial licence agreement with the copyright holder to use it. For licensing, evaluation or pilot access, use https://graphann.com/contact.
