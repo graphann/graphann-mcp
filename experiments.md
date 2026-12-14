@@ -175,3 +175,73 @@ Holdout must not be used for tuning.
 It shows no change in `Query`, `selectHits`, `toHit`, `defaultQueryOpts`, `recallMinScore`, `oversample` or the collapse code.
 The stored text prefix in `slug.go` did not change. The client changed from v0.12.0 to v0.13.0 in `go.mod`, and the 32-query eval gave identical numbers with both on 2026-12-14 (task brief).
 Thus the current code gives the baseline of `76d95de` for the retrieval path. This claim rests on the diff and on the 32-query eval. This run did not build `76d95de`.
+
+## Signal analysis for the recall rejection (2026-12-14, dev part only)
+
+Command: `GRAPHANN_EVALSIGNALS=1 GRAPHANN_URL=http://127.0.0.1:38899 go test -run '^TestEvalSignals$' -count=1 -v .`
+Test: `TestEvalSignals` in `eval_signals_test.go`. It stores the 60 memories of the evaluation set in a throwaway tenant and deletes the tenant at the end.
+It scores the 30 dev queries only: 18 with an answer and 12 without (`no-answer` and `cross-project`). The holdout part was not used.
+This step measures signals. It changes no production code and no constant, and it records no keep-or-revert trial.
+Each query gives up to 20 documents, one chunk per document, with no score floor. A signal is "higher means more likely to have an answer".
+A query passes a threshold if its signal is greater than or equal to the threshold. The grid holds the observed values.
+
+Signals:
+
+- `top1`: dense top score of the query.
+- `margin12`: top1 minus the second document score.
+- `margin1k`: top1 minus the mean of ranks 2 to 5.
+- `zscore`: (top1 minus mean) divided by the population standard deviation of the top 20 scores.
+- `relmedian`: top1 minus the median of the top 20 scores.
+- `overlap`: share of the query content words in the text of the top hit. `overlap_best` takes the maximum over the top 5 hits.
+- `idf_overlap`: the same share, with each query word weighted by ln((N+1)/(df+1)) over the 60 memories.
+- `hybrid_top1`: top score of the hybrid search. `hybrid_agree`: 1 if the hybrid top document equals the dense top document.
+- `rerank_top1`, `rerank_margin12`: top rerank score, and the gap between the first two rerank scores.
+- `short`: number of content words in the query (a control).
+
+Content words: lower case, split on non-letters and non-digits, drop words shorter than 3 characters and the fixed stop-word list, strip one trailing `s`.
+
+Result of the first run, sorted by AUC. Counts: `junk` is unanswered queries that pass (of 12). `lost` is answered queries that fail (of 18).
+
+| signal | AUC | best threshold | junk / lost | strict junk (lost 0) |
+|--------|-----|----------------|-------------|----------------------|
+| rerank_top1 | 0.8796 | -6.1299 | 5 / 0 | 5 |
+| top1 | 0.8704 | 0.8040 | 5 / 0 | 5 |
+| relmedian | 0.8657 | 0.0408 | 1 / 3 | 10 |
+| margin1k | 0.8519 | 0.0179 | 3 / 2 | 7 |
+| hybrid_top1 | 0.7917 | 0.7981 | 5 / 3 | 10 |
+| zscore | 0.7500 | 2.0242 | 7 / 0 | 7 |
+| overlap | 0.7106 | 0.2000 | 2 / 6 | 12 |
+| margin12 | 0.7083 | 0.0123 | 2 / 6 | 10 |
+| overlap_best | 0.6991 | 0.1667 | 6 / 3 | 12 |
+| rerank_margin12 | 0.6991 | 2.0336 | 2 / 5 | 10 |
+| idf_overlap | 0.6875 | 0.1268 | 4 / 5 | 12 |
+| hybrid_agree | 0.6250 | 1 | 5 / 6 | 12 |
+| short | 0.4537 | 4 | 9 / 0 | 9 |
+
+Two-signal rules over `rerank_top1`, `top1` and `relmedian` (the three best by AUC; `top1` is already among them). Thresholds come from a grid on the dev queries.
+
+| rule | strict (lost 0): thresholds | strict junk | best overall: junk / lost |
+|------|-----------------------------|-------------|---------------------------|
+| rerank_top1 AND top1 | -6.5901, 0.8040 | 3 | 3 / 0 |
+| rerank_top1 OR top1 | -5.3431, 0.8075 | 4 | 4 / 0 |
+| rerank_top1 AND relmedian | -6.1299, 0.0175 | 4 | 4 / 0 |
+| rerank_top1 OR relmedian | -5.3431, 0.0380 | 4 | 4 / 0 |
+| top1 AND relmedian | 0.8040, 0.0170 | 4 | 4 / 0 |
+| top1 OR relmedian | 0.8055, 0.0380 | 4 | 4 / 0 |
+
+The best strict rule is `rerank_top1 >= -6.5901 AND top1 >= 0.8040`: 3 of 12 unanswered queries pass and no answered query fails.
+Unanswered dev queries that pass this rule:
+
+- same-domain: "what is the maximum refund window in days for card payments", "how long does a watering reminder snooze last"
+- short: "latency"
+
+No strict rule rejects "how long does a watering reminder snooze last". All cross-project and unrelated dev queries fall below the best strict rule.
+
+### Reading
+
+- The dense top score and the rerank top score carry the most information. Both reach AUC 0.87 to 0.88. Neither separates the groups alone, because 5 of 12 unanswered queries pass at the strict threshold.
+- Together, the two scores reject 9 of 12 unanswered queries with no lost answer. The thresholds sit on single dev queries, so they probably fit these 30 queries too closely.
+- The lexical overlap signals and the hybrid signals do not help. The one-word query "latency" shares its only word with a stored memory, so every overlap signal passes it.
+- Same-domain questions without a stored answer stay unsolved: one of them scores 0.8433 on the dense score and passes every strict rule.
+- The numbers come from about 30 dev queries, so small differences are not reliable. The holdout part was not used.
+- A second run did not give identical numbers. The `top1` and `rerank_top1` values matched to four decimals. Small drifts appeared in `margin12`, `zscore` and the hybrid scores. The `zscore` threshold moved from 2.0242 to 2.0219. `hybrid_top1` gave AUC 0.7778 and a different best threshold. The order of the other signals and all `RULE` lines stayed the same.
