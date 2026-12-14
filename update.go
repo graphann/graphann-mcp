@@ -2,10 +2,7 @@ package main
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -22,12 +19,12 @@ const (
 	updateInterval = 24 * time.Hour
 	// updateTimeout bounds the whole request, including the connection and the body.
 	updateTimeout = 5 * time.Second
-	// updateBodyLimit is the most that the check reads of a response.
-	updateBodyLimit = 64 << 10
-	// maxRedirects is how many redirects the check follows, and only to https.
-	maxRedirects = 3
-	// latestReleaseURL is the only address that the check asks.
-	latestReleaseURL = "https://api.github.com/repos/graphann/graphann-mcp/releases/latest"
+	// latestReleaseURL is the only address that the check asks. GitHub answers a HEAD with a
+	// redirect to the page of the latest release, and the answer has no rate limit headers.
+	latestReleaseURL = "https://github.com/graphann/graphann-mcp/releases/latest"
+	// releaseHost and releaseTagPrefix describe the one Location that the check accepts.
+	releaseHost      = "github.com"
+	releaseTagPrefix = "/graphann/graphann-mcp/releases/tag/"
 	// releasePageURL is where a user finds a release when brew does not manage the binary.
 	releasePageURL = "https://github.com/graphann/graphann-mcp/releases"
 	// brewUpgradeCommand updates the cask. The tap is already known to a user who installed it.
@@ -98,7 +95,7 @@ func newUpdateChecker(ver string) *updateChecker {
 		return nil
 	}
 	return &updateChecker{
-		client:   httpsOnlyClient(&http.Client{}),
+		client:   noRedirectClient(&http.Client{}),
 		now:      time.Now,
 		exe:      os.Executable,
 		url:      latestReleaseURL,
@@ -108,18 +105,10 @@ func newUpdateChecker(ver string) *updateChecker {
 	}
 }
 
-// httpsOnlyClient returns a copy of c that follows a few redirects, and only to https.
-func httpsOnlyClient(c *http.Client) *http.Client {
+// noRedirectClient returns a copy of c that does not follow a redirect: the redirect is the answer.
+func noRedirectClient(c *http.Client) *http.Client {
 	out := *c
-	out.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if req.URL.Scheme != "https" {
-			return errors.New("redirect to a URL that is not https")
-		}
-		if len(via) > maxRedirects {
-			return errors.New("too many redirects")
-		}
-		return nil
-	}
+	out.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &out
 }
 
@@ -206,31 +195,43 @@ func (c *updateChecker) stamp() {
 	_ = os.WriteFile(c.stampPath(), []byte(c.now().UTC().Format(time.RFC3339)), stampFileMode)
 }
 
-// fetch returns the release that GitHub names as the latest. Any failure gives false.
+// fetch returns the release that the page of the latest release redirects to. Any failure gives
+// false.
 func (c *updateChecker) fetch(ctx context.Context) (semver, bool) {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, c.url, nil)
 	if err != nil {
 		return semver{}, false
 	}
-	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "graphann-mcp/"+strings.TrimPrefix(c.version, "v"))
 	resp, err := c.client.Do(req)
 	if err != nil {
 		return semver{}, false
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
+	switch resp.StatusCode {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+	default:
 		return semver{}, false
 	}
-	var body struct {
-		TagName string `json:"tag_name"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, updateBodyLimit)).Decode(&body); err != nil {
+	return releaseFromLocation(resp.Header.Get("Location"))
+}
+
+// releaseFromLocation reads the release from the one Location that the check accepts:
+// https://github.com/graphann/graphann-mcp/releases/tag/<tag>, with one tag segment and nothing
+// after it.
+func releaseFromLocation(location string) (semver, bool) {
+	u, err := url.Parse(location)
+	if err != nil || u.Scheme != "https" || u.Host != releaseHost || u.User != nil ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(location, "#") || u.Opaque != "" {
 		return semver{}, false
 	}
-	return parseRelease(body.TagName)
+	tag, ok := strings.CutPrefix(u.Path, releaseTagPrefix)
+	if !ok || strings.Contains(tag, "/") {
+		return semver{}, false
+	}
+	return parseRelease(tag)
 }
 
 // updateCheckSetting reads the off switch. The flag wins over the variable. A value other than 0,

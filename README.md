@@ -148,7 +148,7 @@ The client retries a failed request up to 8 times, with exponential backoff that
 
 ### Update notice
 
-At most once in 24 hours, the server asks `https://api.github.com/repos/graphann/graphann-mcp/releases/latest` for the latest release. If it is newer than the running version, the server writes one line to stderr:
+At most once in 24 hours, the server sends one `HEAD` request to the public release page `https://github.com/graphann/graphann-mcp/releases/latest`. GitHub answers with a redirect to the page of the latest release, for example `.../releases/tag/v0.16.0`. The server reads the tag from that `Location` and does not follow the redirect. If the release is newer than the running version, the server writes one line to stderr:
 
 ```
 update: graphann-mcp v0.16.0 is available (running v0.15.9). Update with: brew upgrade --cask graphann-mcp
@@ -157,11 +157,11 @@ update: graphann-mcp v0.16.0 is available (running v0.15.9). Update with: brew u
 If the binary does not run from a Homebrew Caskroom, the line ends with `Release page: https://github.com/graphann/graphann-mcp/releases` instead of the brew command. The server never updates itself: you update with Homebrew or from the release page.
 
 - The check runs in the background after the server starts. It never delays the start or a tool call, and it ends when the server ends.
-- The request uses https, has a limit of 5 seconds, and reads at most 64 KiB. It sends the headers `Accept` and `User-Agent` (`graphann-mcp/<version>`) and nothing else: no user name, token, path, host name or project data.
-- The line holds only the two version numbers and fixed text. A tag that is not three numbers, such as a pre-release, and any failure give no notice. The server does not write to stdout.
+- The request uses https, has a limit of 5 seconds, and reads no body. It sends the header `User-Agent` (`graphann-mcp/<version>`) and nothing else: no user name, token, path, host name or project data.
+- The server accepts a `Location` only when it is `https://github.com/graphann/graphann-mcp/releases/tag/<tag>` with one tag segment and no query or fragment. The line holds only the two version numbers and fixed text. A tag that is not three numbers, such as a pre-release, and any other answer give no notice. The server does not write to stdout.
 - The time of the last attempt is kept in the file `graphann-mcp/update-check` in your user cache directory, as an RFC 3339 time and nothing else. The server writes it after every attempt, also after a failure, so a network failure does not repeat the request in every session. A missing or corrupt file means that the check runs.
 - To turn the check off, start with `-no-update-check` or set `GRAPHANN_UPDATE_CHECK=0` (or `false`). The flag wins over the variable. A value other than `0`, `false`, `1`, `true` or empty logs a warning and leaves the check on. A `dev` build never checks.
-- GitHub limits requests without a token for each address, and several users behind one address can share the limit. A refused request gives no notice and counts as an attempt.
+- The release page is public and has no rate limit for this request, so users behind a shared address see the notice too. A request that fails counts as an attempt.
 
 ### Start without a reachable GraphANN
 
