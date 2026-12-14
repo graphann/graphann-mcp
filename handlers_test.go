@@ -446,8 +446,9 @@ func TestMemoryRecall(t *testing.T) {
 			args: map[string]any{"query": "tabs"},
 			contains: []string{
 				"[Memory: 2 relevant item(s)]",
-				"1. (#0) [scope:project date:undated kind:preference] tabs over spaces",
-				"2. (#1) [scope:project date:undated] postgres for billing",
+				"1. (#0) [score:0.900 scope:project date:undated kind:preference] tabs over spaces",
+				"2. (#1) [score:0.800 match:weak scope:project date:undated] postgres for billing",
+				weakMatchNote,
 			},
 			absent: []string{"weather", "[kind:preference]"},
 		},
@@ -487,8 +488,9 @@ func TestMemoryRecall(t *testing.T) {
 			seed: func(f *fakeAPI) { seedScored(f, memoryIDPrefix+"c", "weather is nice", scoreLow) },
 			args: map[string]any{"query": "tabs"},
 			contains: []string{
-				`[Memory] no relevant items for "tabs".`,
+				`[Memory] no stored memory matched "tabs" well enough. memory_search shows weaker matches with their scores.`,
 			},
+			absent: []string{"<memory-data"},
 		},
 		{
 			name:        "blank query is a tool error",
@@ -868,7 +870,7 @@ func TestStoreThenReadBack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := resultText(t, recall); !strings.Contains(got, "(#0) [scope:project date:undated kind:decision] Use ArgoCD for deploys") {
+	if got := resultText(t, recall); !strings.Contains(got, "(#0) [score:0.950 scope:project date:undated kind:decision] Use ArgoCD for deploys") {
 		t.Errorf("recall = %q, want the stored memory with its kind", got)
 	}
 	recent, err := h.call(t, toolListRecent, nil)
@@ -1126,7 +1128,7 @@ func TestOtherToolsKeepTheirRules(t *testing.T) {
 		}
 	}
 	t.Run("recall hides what search and forget still show", func(t *testing.T) {
-		runToolCases(t, toolRecall, []toolCase{{name: "recall", seed: seed, args: map[string]any{"query": "tabs"}, contains: []string{"no relevant items"}}})
+		runToolCases(t, toolRecall, []toolCase{{name: "recall", seed: seed, args: map[string]any{"query": "tabs"}, contains: []string{"no stored memory matched", "memory_search shows weaker matches"}}})
 	})
 	runToolCases(t, toolSearch, []toolCase{{name: "search shows a result below the recall floor", seed: seed, args: map[string]any{"query": "tabs"}, contains: []string{"tabs over spaces", "score:0.500"}, check: noRerank}})
 	runToolCases(t, toolForget, []toolCase{{name: "forget lists a candidate below the recall floor", seed: seed, args: map[string]any{"query": "tabs"}, contains: []string{"tabs over spaces"}, check: noRerank}})
@@ -1144,4 +1146,17 @@ func TestOtherToolsKeepTheirRules(t *testing.T) {
 		name: "store probes for a duplicate without rerank", seed: seed,
 		args: map[string]any{"text": "a brand new fact"}, contains: []string{"Stored memory"}, check: noRerank,
 	}})
+}
+
+func TestRecallDescriptionNamesTheLabel(t *testing.T) {
+	h := newHarness(t, nil)
+	res, err := h.cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	for _, tool := range res.Tools {
+		if tool.Name == toolRecall && !strings.Contains(tool.Description, weakMatchSeg) {
+			t.Errorf("recall description lacks %q: %s", weakMatchSeg, tool.Description)
+		}
+	}
 }

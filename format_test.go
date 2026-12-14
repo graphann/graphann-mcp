@@ -278,12 +278,8 @@ func TestEntryMetadata(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			out, err := newFormatter("proj", counterNonce()).recall("q", []Hit{c.hit})
-			if err != nil {
-				t.Fatalf("recall: %v", err)
-			}
-			if !strings.Contains(out, "1. "+c.want+"\n") {
-				t.Errorf("want line %q in\n%s", c.want, out)
+			if got := entry(c.hit, recallSnippetLen); got != c.want {
+				t.Errorf("entry = %q, want %q", got, c.want)
 			}
 		})
 	}
@@ -292,14 +288,16 @@ func TestEntryMetadata(t *testing.T) {
 // The cut marker, the header and the tags form the whole output the agent sees.
 func TestRecallOutputPinned(t *testing.T) {
 	text := "[kind:decision tags:db] " + strings.Repeat("x", recallSnippetLen+940)
-	out, err := newFormatter("proj", counterNonce()).recall("q", []Hit{docHit(42, text)})
+	weak := docHit(42, text)
+	weak.Weak = true
+	out, err := newFormatter("proj", counterNonce()).recall("q", []Hit{weak})
 	if err != nil {
 		t.Fatalf("recall: %v", err)
 	}
 	want := "[Memory: 1 relevant item(s)]\n" +
-		fmt.Sprintf(memoryDataHeaderFmt, "proj") + "\n" +
+		fmt.Sprintf(memoryDataHeaderFmt, "proj") + " " + weakMatchNote + "\n" +
 		`<memory-data-0000000000000001 project="proj">` + "\n" +
-		"1. (#42) [scope:project date:undated kind:decision tags:db] " + strings.Repeat("x", recallSnippetLen) +
+		"1. (#42) [score:0.900 match:weak scope:project date:undated kind:decision tags:db] " + strings.Repeat("x", recallSnippetLen) +
 		" [cut: 300 of 1240 chars; full text: memory_get id=42]\n" +
 		"</memory-data-0000000000000001>"
 	if out != want {
@@ -368,5 +366,41 @@ func TestGetOutputIsNotCut(t *testing.T) {
 	}
 	if !strings.Contains(out, "(#8) [scope:project date:undated kind:fact]") {
 		t.Errorf("get output lacks metadata:\n%.200s", out)
+	}
+}
+
+func TestRecallShowsScoreAndLabelInsideTheBlock(t *testing.T) {
+	strong, weak := docHit(1, "strong memory"), docHit(2, "weak memory")
+	strong.Score, weak.Score, weak.Weak = 0.912, 0.801, true
+	out, err := newFormatter("proj", counterNonce()).recall("q", []Hit{strong, weak})
+	if err != nil {
+		t.Fatalf("recall: %v", err)
+	}
+	open := strings.Index(out, "<memory-data-")
+	if open < 0 {
+		t.Fatalf("no data block in\n%s", out)
+	}
+	header, block := out[:open], out[open:]
+	if !strings.Contains(header, weakMatchNote) {
+		t.Errorf("header lacks %q:\n%s", weakMatchNote, header)
+	}
+	for _, want := range []string{"1. (#1) [score:0.912 scope:project", "2. (#2) [score:0.801 match:weak scope:project"} {
+		if !strings.Contains(block, want) {
+			t.Errorf("block lacks %q:\n%s", want, block)
+		}
+	}
+	if strings.Contains(block, "1. (#1) [score:0.912 match:weak") {
+		t.Errorf("a strong result carries the weak label:\n%s", block)
+	}
+}
+
+func TestRecallRejectedMessage(t *testing.T) {
+	out, err := newFormatter("proj", counterNonce()).recall("tabs", nil)
+	if err != nil {
+		t.Fatalf("recall: %v", err)
+	}
+	want := `[Memory] no stored memory matched "tabs" well enough. memory_search shows weaker matches with their scores.`
+	if out != want {
+		t.Errorf("message = %q, want %q", out, want)
 	}
 }
