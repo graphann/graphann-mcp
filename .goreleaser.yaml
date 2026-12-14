@@ -50,6 +50,24 @@ release:
   draft: false
   prerelease: auto
 
+homebrew_casks:
+  - name: graphann-mcp
+    binaries:
+      - graphann-mcp
+    repository:
+      owner: lukaszraczylo
+      name: homebrew-taps
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+    directory: Casks
+    homepage: https://github.com/graphann/graphann-mcp
+    description: "MCP server that gives AI coding agents long-term memory in a GraphANN instance"
+    hooks:
+      post:
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/graphann-mcp"]
+          end
+
 signs:
   - cmd: cosign
     signature: "${artifact}.sigstore.json"

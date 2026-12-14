@@ -33,6 +33,18 @@ The server does not send an API key. Use it with a GraphANN instance that accept
 
 Download a prebuilt binary from the [GitHub releases](https://github.com/graphann/graphann-mcp/releases) page. Each release has archives for Linux, macOS and Windows on amd64 and arm64, plus a checksum file.
 
+On macOS or Linux, install the release binary with Homebrew:
+
+```sh
+brew install --cask lukaszraczylo/taps/graphann-mcp
+```
+
+Or install the latest release with Go 1.27.5 or later:
+
+```sh
+go install github.com/graphann/graphann-mcp@latest
+```
+
 Or clone the repository and build the binary:
 
 ```sh
