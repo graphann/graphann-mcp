@@ -54,14 +54,20 @@ const lookupPageSize = 5
 // IDs for the current process. Bootstrap runs lazily under a mutex and is
 // retried on the next call after a failure.
 type Memory struct {
-	Client     graphAPI
-	lookup     entryLookup
+	Client graphAPI
+	lookup entryLookup
+	// shared is the Memory of the shared index. It is built on first use from sharedID.
+	shared     *Memory
 	now        func() time.Time
 	resolve    func(context.Context) (projectIndex, error)
 	TenantSlug string
 	IndexSlug  string
 	TenantID   string
 	IndexID    string
+	// sharedID is the index id of the shared memory, empty until the index is known to exist.
+	sharedID string
+	// scopeName is scopeShared for the Memory of the shared index and empty for a project.
+	scopeName  string
 	indexDesc  string
 	legacySlug string
 	oldDirSlug string
@@ -152,6 +158,9 @@ func (m *Memory) Ensure(ctx context.Context) error {
 		m.IndexSlug, m.legacySlug, m.oldDirSlug, m.resolution = p.Slug, p.Legacy, p.OldDir, p.Resolution
 	}
 	p := projectIndex{Slug: m.IndexSlug, Legacy: m.legacySlug, OldDir: m.oldDirSlug, Resolution: m.resolution}
+	if reservedProject(p.Slug) || reservedProject(p.Legacy) || reservedProject(p.OldDir) {
+		return fmt.Errorf("%w: %q is reserved for the shared memory", errReservedIndex, sharedIndexName)
+	}
 	res, err := bootstrapProject(ctx, m.Client, m.TenantSlug, p, m.indexDesc)
 	if err != nil {
 		return err
@@ -162,9 +171,61 @@ func (m *Memory) Ensure(ctx context.Context) error {
 	if res.staleSlug != "" {
 		log.Printf("note: index %q holds %d memories from an earlier release; set GRAPHANN_INDEX=%s to use it", res.staleSlug, res.staleDocs, res.staleSlug)
 	}
-	m.TenantID, m.IndexID, m.resolution, m.ready = res.tenantID, res.indexID, res.resolution, true
+	m.TenantID, m.IndexID, m.resolution, m.sharedID, m.ready = res.tenantID, res.indexID, res.resolution, res.sharedID, true
 	return nil
 }
+
+// sharedMemory returns the Memory of the shared index, or nil when the process does not know of
+// one. Call it after Ensure.
+func (m *Memory) sharedMemory() *Memory {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.sharedLocked()
+}
+
+// sharedLocked builds the shared Memory from sharedID once. The caller holds mu.
+func (m *Memory) sharedLocked() *Memory {
+	if m.sharedID == "" {
+		return nil
+	}
+	if m.shared == nil {
+		s := NewMemory(m.Client, m.TenantSlug, sharedIndexName)
+		s.TenantID, s.IndexID, s.ready, s.scopeName = m.TenantID, m.sharedID, true, scopeShared
+		s.metadataMode, s.now, s.lookup = m.metadataMode, m.now, m.lookup
+		m.shared = s
+	}
+	return m.shared
+}
+
+// createShared creates the shared index at the first shared store. A parallel process can have
+// created it first, which is not an error.
+func (m *Memory) createShared(ctx context.Context) (*Memory, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s := m.sharedLocked(); s != nil {
+		return s, nil
+	}
+	slug := sharedIndexID(m.TenantSlug)
+	created, err := m.Client.CreateIndex(ctx, m.TenantID, graphann.CreateIndexRequest{ID: slug, Name: sharedIndexName, Description: sharedIndexDesc})
+	switch {
+	case errors.Is(err, graphann.ErrConflict):
+		id, found, lerr := lookupIndex(ctx, m.Client, m.TenantID, slug)
+		if lerr != nil || !found {
+			return nil, fmt.Errorf("shared index: %w", errors.Join(err, lerr))
+		}
+		m.sharedID = id
+	case err != nil:
+		return nil, fmt.Errorf("create shared index: %w", err)
+	case created == nil || created.ID == "":
+		return nil, errors.New("create shared index: empty id in response")
+	default:
+		m.sharedID = created.ID
+	}
+	return m.sharedLocked(), nil
+}
+
+// sharedIndexDesc describes the shared index on the server.
+const sharedIndexDesc = "shared Claude Code memory index"
 
 // bootstrap ensures the friendly tenant + index exist and returns the
 // server-side IDs. GraphANN identifies tenants/indexes by their friendly
@@ -182,6 +243,7 @@ func bootstrap(ctx context.Context, api graphAPI, tenantSlug, indexSlug, indexDe
 // bootstrapResult is the outcome of bootstrapProject. staleSlug names an index
 // with memories of an earlier release that was not chosen.
 type bootstrapResult struct {
+	sharedID   string
 	tenantID   string
 	indexID    string
 	resolution string
@@ -200,6 +262,11 @@ func bootstrapProject(ctx context.Context, api graphAPI, tenantSlug string, p pr
 	res := bootstrapResult{tenantID: tenantID, resolution: p.Resolution}
 	if p.Legacy == "" || p.Legacy == p.Slug {
 		res.indexID, err = ensureIndex(ctx, api, tenantID, tenantSlug, p.Slug, indexDesc)
+		if err != nil {
+			return res, err
+		}
+		// This path makes no listing, so one lookup tells whether the shared index exists.
+		res.sharedID, _, err = lookupIndex(ctx, api, tenantID, sharedIndexID(tenantSlug))
 		return res, err
 	}
 
@@ -212,6 +279,9 @@ func bootstrapProject(ctx context.Context, api graphAPI, tenantSlug string, p pr
 		for _, ix := range list.Indexes {
 			byID[ix.ID] = ix
 		}
+	}
+	if ix, ok := byID["i_"+sharedIndexID(tenantSlug)]; ok {
+		res.sharedID = ix.ID
 	}
 	find := func(slug string) (graphann.Index, bool) {
 		for _, cand := range []string{slug, slugify(tenantSlug + "-" + slug)} {

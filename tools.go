@@ -27,6 +27,7 @@ const (
 // github.com/google/jsonschema-go.
 type StoreArgs struct {
 	// Replaces is a pointer so that document id 0 is not the same as an omitted argument.
+	Scope    string   `json:"scope,omitempty" jsonschema:"project (default) or shared. Use shared only for a fact that holds for every project of this user, such as a general preference or a tool convention, never for a fact about one project and never for a secret. replaces refers to a memory of the same scope."`
 	Replaces *int     `json:"replaces,omitempty" jsonschema:"optional document id (the #N shown by memory_search, memory_recall and memory_list_recent) of an outdated memory that this one replaces, because the fact changed. The old memory stays in the index with a replaced marker, and memory_recall stops returning it. Leave it out unless the new memory replaces an existing one; 0 is a valid id."`
 	Text     string   `json:"text" jsonschema:"the fact, preference, decision, or note to remember. Keep it self-contained — future recall will retrieve this verbatim."`
 	Kind     string   `json:"kind,omitempty" jsonschema:"optional category such as fact, preference, decision, event, todo, or reference. Stored with the memory."`
@@ -46,11 +47,15 @@ func registerStore(server *mcp.Server, mem *Memory, f *formatter) {
 			"Without replaces, a changed or contradicting statement is stored beside the old one.",
 		Annotations: writeAnnotations(false),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args StoreArgs) (*mcp.CallToolResult, any, error) {
-		res, err := mem.Store(ctx, args)
+		target, err := mem.forScope(ctx, args.Scope, true)
 		if err != nil {
 			return errorResult(err.Error()), nil, nil
 		}
-		return formatted(f.stored(res, mem.IndexID))
+		res, err := target.Store(ctx, args)
+		if err != nil {
+			return errorResult(err.Error()), nil, nil
+		}
+		return formatted(f.stored(res, target.IndexID))
 	})
 }
 
@@ -123,6 +128,7 @@ func registerRecall(server *mcp.Server, mem *Memory, f *formatter, rc recallConf
 type ForgetArgs struct {
 	ID    *int   `json:"id,omitempty" jsonschema:"document id of the memory to delete (the #N shown by memory_search, memory_recall and memory_list_recent). The only way to delete. Pass id or query, not both."`
 	Query string `json:"query,omitempty" jsonschema:"natural-language description of the memory to forget. Deletes nothing: lists candidate memories with their ids. Call again with id to delete one. Pass id or query, not both."`
+	Scope string `json:"scope,omitempty" jsonschema:"project (default) or shared: the index that the id belongs to. Ids are per index, so #3 can exist in both. A result marked scope:shared needs scope shared."`
 }
 
 func registerForget(server *mcp.Server, mem *Memory, f *formatter) {
@@ -132,14 +138,19 @@ func registerForget(server *mcp.Server, mem *Memory, f *formatter) {
 			"A delete is permanent and cannot be undone. " +
 			"Pass id to delete that memory. " +
 			"Pass query to list candidate memories without deleting anything. " +
-			"Pass id or query, not both: a call with both fails and deletes nothing.",
+			"Pass id or query, not both: a call with both fails and deletes nothing. " +
+			"A shared memory is deleted only with scope shared and an id, and every project of the user loses it.",
 		Annotations: writeAnnotations(true),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args ForgetArgs) (*mcp.CallToolResult, any, error) {
 		q := strings.TrimSpace(args.Query)
 		if q == "" && args.ID == nil {
 			return errorResult("query or id is required"), nil, nil
 		}
-		res, err := mem.Forget(ctx, q, args.ID)
+		target, err := mem.forScope(ctx, args.Scope, false)
+		if err != nil {
+			return errorResult(err.Error()), nil, nil
+		}
+		res, err := target.Forget(ctx, q, args.ID)
 		if err != nil {
 			return errorResult(err.Error()), nil, nil
 		}
@@ -154,9 +165,10 @@ func registerForget(server *mcp.Server, mem *Memory, f *formatter) {
 
 // RelatedArgs is the schema for the memory_related tool.
 type RelatedArgs struct {
-	ID   int `json:"id" jsonschema:"document id of the source memory (the #N shown by memory_search, memory_recall and memory_list_recent)"`
-	K    int `json:"k,omitempty" jsonschema:"maximum number of related memories (default 5, max 20)"`
-	Hops int `json:"hops,omitempty" jsonschema:"1 (default) for memories similar to the source; 2 to walk through another memory and surface connections a direct search does not show"`
+	Scope string `json:"scope,omitempty" jsonschema:"project (default) or shared: the index that the id belongs to. Ids are per index, so #3 can exist in both. A result marked scope:shared needs scope shared."`
+	ID    int    `json:"id" jsonschema:"document id of the source memory (the #N shown by memory_search, memory_recall and memory_list_recent)"`
+	K     int    `json:"k,omitempty" jsonschema:"maximum number of related memories (default 5, max 20)"`
+	Hops  int    `json:"hops,omitempty" jsonschema:"1 (default) for memories similar to the source; 2 to walk through another memory and surface connections a direct search does not show"`
 }
 
 func registerRelated(server *mcp.Server, mem *Memory, f *formatter) {
@@ -168,7 +180,11 @@ func registerRelated(server *mcp.Server, mem *Memory, f *formatter) {
 			"Memories stored before this tool existed are matched by their text, one hop only.",
 		Annotations: readAnnotations(),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args RelatedArgs) (*mcp.CallToolResult, any, error) {
-		res, err := mem.Related(ctx, args.ID, clampK(args.K, relatedDefaultK, relatedMaxK), args.Hops)
+		target, err := mem.forScope(ctx, args.Scope, false)
+		if err != nil {
+			return errorResult(err.Error()), nil, nil
+		}
+		res, err := target.Related(ctx, args.ID, clampK(args.K, relatedDefaultK, relatedMaxK), args.Hops)
 		if err != nil {
 			return errorResult(err.Error()), nil, nil
 		}
@@ -183,7 +199,8 @@ func registerRelated(server *mcp.Server, mem *Memory, f *formatter) {
 
 // GetArgs is the schema for the memory_get tool.
 type GetArgs struct {
-	ID int `json:"id" jsonschema:"document id of the memory (the #N shown by memory_search, memory_recall and memory_list_recent)"`
+	Scope string `json:"scope,omitempty" jsonschema:"project (default) or shared: the index that the id belongs to. Ids are per index, so #3 can exist in both. A result marked scope:shared needs scope shared."`
+	ID    int    `json:"id" jsonschema:"document id of the memory (the #N shown by memory_search, memory_recall and memory_list_recent)"`
 }
 
 func registerGet(server *mcp.Server, mem *Memory, f *formatter) {
@@ -193,7 +210,11 @@ func registerGet(server *mcp.Server, mem *Memory, f *formatter) {
 			"Returns the whole memory, never cut, with its scope, date, kind, tags and source.",
 		Annotations: readAnnotations(),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args GetArgs) (*mcp.CallToolResult, any, error) {
-		h, err := mem.Get(ctx, args.ID)
+		target, err := mem.forScope(ctx, args.Scope, false)
+		if err != nil {
+			return errorResult(err.Error()), nil, nil
+		}
+		h, err := target.Get(ctx, args.ID)
 		if err != nil {
 			return errorResult(err.Error()), nil, nil
 		}

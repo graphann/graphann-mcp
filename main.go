@@ -14,6 +14,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -105,6 +106,15 @@ func (c recallConfig) validate() error {
 	return nil
 }
 
+// checkIndexName refuses an explicit index name in the reserved shared name. A name that slugify
+// made cannot fall in it, so only the -index flag can.
+func checkIndexName(slug string) error {
+	if reservedProject(slug) {
+		return fmt.Errorf("%w: %q is reserved for the shared memory, so choose another -index", errReservedIndex, sharedIndexName)
+	}
+	return nil
+}
+
 // versionLine returns the -version output without a trailing newline.
 func versionLine() string {
 	if version == devVersion {
@@ -153,6 +163,11 @@ func main() {
 	ctx := context.Background()
 	explicit := false
 	flag.Visit(func(f *flag.Flag) { explicit = explicit || f.Name == "index" })
+	if explicit {
+		if err := checkIndexName(*index); err != nil {
+			log.Fatalf("start refused: %v", err)
+		}
+	}
 	resolve := func(ctx context.Context) (projectIndex, error) {
 		if explicit {
 			return projectIndex{Slug: *index, Resolution: resEnv}, nil
@@ -184,7 +199,9 @@ func main() {
 	// Best-effort eager bootstrap so we surface connectivity / auth issues at
 	// startup rather than on the first tool call. Failures are logged but do
 	// not abort — tool handlers will retry and return a readable error.
-	if err := mem.Ensure(ctx); err != nil {
+	if err := mem.Ensure(ctx); errors.Is(err, errReservedIndex) {
+		log.Fatalf("start refused: %v", err)
+	} else if err != nil {
 		log.Printf("warning: initial bootstrap failed (will retry on first tool call): %v", err)
 	} else {
 		log.Printf("bootstrap ok: %s", mem.bootstrapLine())

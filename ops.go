@@ -192,6 +192,44 @@ func collapseByDoc(hits []Hit) []Hit {
 	return out
 }
 
+// errBadScope is the error of a scope that is neither project nor shared.
+var errBadScope = errors.New("scope must be project or shared")
+
+// errNoShared means no shared index exists yet, so there is nothing to read.
+var errNoShared = errors.New("no shared memory exists yet: store one with scope shared first")
+
+// forScope returns the Memory of a scope: the project, or the shared index. Only a store creates
+// the shared index; a read of a missing one is an error.
+func (m *Memory) forScope(ctx context.Context, scope string, create bool) (*Memory, error) {
+	switch scope {
+	case "", scopeProject:
+		return m, nil
+	case scopeShared:
+	default:
+		return nil, errBadScope
+	}
+	if err := m.Ensure(ctx); err != nil {
+		return nil, fmt.Errorf("bootstrap: %w", err)
+	}
+	if s := m.sharedMemory(); s != nil {
+		return s, nil
+	}
+	if !create {
+		return nil, errNoShared
+	}
+	return m.createShared(ctx)
+}
+
+// tag marks hits with the scope of this Memory. A project hit keeps an empty scope.
+func (m *Memory) tag(hits []Hit) []Hit {
+	if m.scopeName != "" {
+		for i := range hits {
+			hits[i].Scope = m.scopeName
+		}
+	}
+	return hits
+}
+
 // Query searches memory and returns at most k hits.
 func (m *Memory) Query(ctx context.Context, q string, k int, o queryOpts) ([]Hit, error) {
 	fetch := k
@@ -208,7 +246,7 @@ func (m *Memory) Query(ctx context.Context, q string, k int, o queryOpts) ([]Hit
 	if err != nil {
 		return nil, err
 	}
-	return selectHits(resp, k, o), nil
+	return m.tag(selectHits(resp, k, o)), nil
 }
 
 // passes applies the dense floor and, for a reranked result, the rerank floor. A result
@@ -352,7 +390,7 @@ func (m *Memory) readOld(ctx context.Context, id int) (oldMemory, error) {
 	if err != nil {
 		return oldMemory{}, fmt.Errorf("replace: lookup failed: %w", err)
 	}
-	o := oldMemory{ext: doc.ExternalID, hit: Hit{DocID: id, HasDoc: true, Text: joinChunks(doc.Chunks)}}
+	o := oldMemory{ext: doc.ExternalID, hit: Hit{DocID: id, HasDoc: true, Text: joinChunks(doc.Chunks), Scope: m.scopeName}}
 	if strings.HasPrefix(o.ext, metadataIDPrefix) {
 		if m.lookup == nil {
 			return oldMemory{}, errNoLookup
@@ -648,7 +686,7 @@ func (m *Memory) Get(ctx context.Context, id int) (Hit, error) {
 	if err != nil {
 		return Hit{}, fmt.Errorf("get: lookup failed: %w", err)
 	}
-	h := Hit{DocID: id, HasDoc: true, Text: joinChunks(doc.Chunks)}
+	h := Hit{DocID: id, HasDoc: true, Text: joinChunks(doc.Chunks), Scope: m.scopeName}
 	h.applyEntry(m.entryOf(ctx, doc.ExternalID))
 	return h, nil
 }
@@ -690,7 +728,7 @@ func (m *Memory) forgetByID(ctx context.Context, id int) (ForgetResult, error) {
 	if err != nil {
 		return ForgetResult{}, fmt.Errorf("forget: lookup failed: %w", err)
 	}
-	h := Hit{DocID: id, HasDoc: true, Text: joinChunks(doc.Chunks)}
+	h := Hit{DocID: id, HasDoc: true, Text: joinChunks(doc.Chunks), Scope: m.scopeName}
 	h.applyEntry(m.entryOf(ctx, doc.ExternalID))
 	return m.deleteDoc(ctx, h)
 }
@@ -708,6 +746,7 @@ type RecentItem struct {
 	Meta     *memoryMeta
 	Replaced *replacedMark
 	Text     string
+	Scope    string
 	DocID    int
 }
 
@@ -732,7 +771,7 @@ func (m *Memory) ListRecent(ctx context.Context, k int) (items []RecentItem, tot
 		if derr != nil || doc == nil || len(doc.Chunks) == 0 {
 			continue // deleted or transient: keep walking
 		}
-		items = append(items, RecentItem{DocID: id, Text: joinChunks(doc.Chunks)})
+		items = append(items, RecentItem{DocID: id, Text: joinChunks(doc.Chunks), Scope: m.scopeName})
 		exts = append(exts, doc.ExternalID)
 	}
 	m.attachMeta(ctx, items, exts)
@@ -803,7 +842,7 @@ func (m *Memory) Related(ctx context.Context, id, k, hops int) (RelatedResult, e
 	if err != nil {
 		return RelatedResult{}, fmt.Errorf("related: lookup failed: %w", err)
 	}
-	src := Hit{DocID: id, HasDoc: true, Text: stripTagPrefix(joinChunks(doc.Chunks))}
+	src := Hit{DocID: id, HasDoc: true, Text: stripTagPrefix(joinChunks(doc.Chunks)), Scope: m.scopeName}
 	if doc.ExternalID == "" {
 		hits, err := m.Query(ctx, src.Text, k+1, defaultQueryOpts)
 		if err != nil {
@@ -831,6 +870,11 @@ func (m *Memory) Related(ctx context.Context, id, k, hops int) (RelatedResult, e
 		return RelatedResult{}, fmt.Errorf("related: %w", err)
 	}
 	hits := withoutSource(selectHits(resp, k+1, o), id, k)
+	for i := range hits {
+		if m.scopeName != "" {
+			hits[i].Scope = m.scopeName
+		}
+	}
 	if req.Hops >= relatedWalkHops {
 		hits = withPaths(resp.Results, m.hopDocs(ctx, req.RelatedTo, resp.Results), hits)
 	}

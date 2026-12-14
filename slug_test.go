@@ -2,7 +2,9 @@ package main
 
 import (
 	"reflect"
+	"regexp"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -140,4 +142,42 @@ func TestDecodeMemoryMeta(t *testing.T) {
 			}
 		})
 	}
+}
+
+// serverIDPattern is the pattern the GraphANN server applies to each index id after the "i_"
+// prefix (internal/tenant/types.go, validIDSuffix).
+var serverIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
+
+func TestSharedIndexNameIsReserved(t *testing.T) {
+	const maxTenantSlug = 64 // slugify caps a slug at 64 characters
+	tenant := strings.Repeat("t", maxTenantSlug)
+	id := sharedIndexID(tenant)
+	t.Run("the server accepts the shared index id", func(t *testing.T) {
+		if !serverIDPattern.MatchString(id) || strings.HasPrefix(id, "i_") {
+			t.Errorf("id %q does not match %s, or starts with the index prefix", id, serverIDPattern)
+		}
+	})
+	t.Run("slugify never produces a name with the reserved characters", func(t *testing.T) {
+		inputs := []string{sharedIndexName, id, "graphann shared", "graphann-shared", "GRAPHANN_SHARED", "graphann__shared",
+			"_graphann_shared", sharedIndexName + "_" + tenant, "a_b", "x.y_z", "ünï_côde", "", "  ", "___"}
+		for _, in := range inputs {
+			got := slugify(in)
+			if strings.ContainsRune(got, '_') || got == sharedIndexName || strings.HasPrefix(got, sharedIndexName) {
+				t.Errorf("slugify(%q) = %q, want no underscore and not the reserved name", in, got)
+			}
+		}
+	})
+	t.Run("only a name with an underscore is reserved", func(t *testing.T) {
+		if !strings.ContainsRune(sharedIndexName, '_') {
+			t.Errorf("reserved name %q has no underscore, so slugify could produce it", sharedIndexName)
+		}
+	})
+	t.Run("reservedProject", func(t *testing.T) {
+		for slug, want := range map[string]bool{"proj": false, "graphann-shared": false, "shared": false,
+			sharedIndexName: true, id: true, sharedIndexName + "_x": true, "": false} {
+			if got := reservedProject(slug); got != want {
+				t.Errorf("reservedProject(%q) = %v, want %v", slug, got, want)
+			}
+		}
+	})
 }

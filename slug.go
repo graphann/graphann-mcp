@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -8,6 +9,22 @@ import (
 	"strings"
 	"time"
 )
+
+// sharedIndexName is the reserved name of the shared memory. It holds an underscore, which slugify
+// never produces, so no project index resolved from a name or an identity can equal it. The server
+// accepts it: an index id segment matches ^[a-zA-Z0-9_-]{1,128}$ (internal/tenant/types.go).
+const sharedIndexName = "graphann_shared"
+
+// errReservedIndex means a project index name falls in the reserved shared name.
+var errReservedIndex = errors.New("the index name is reserved for the shared memory")
+
+// sharedIndexID returns the index id of the shared memory of a tenant. It carries the tenant, so
+// two users of one server never meet, and it needs no slugify, which would drop the underscore.
+func sharedIndexID(tenantSlug string) string { return sharedIndexName + "_" + tenantSlug }
+
+// reservedProject reports whether a project index slug falls in the reserved shared name. A
+// slug from slugify never does. An explicit -index value can.
+func reservedProject(slug string) bool { return strings.HasPrefix(slug, sharedIndexName) }
 
 // Metadata keys of a memory written in metadata mode. The marker value tells the reader that
 // the text is clean and the metadata holds the fields.

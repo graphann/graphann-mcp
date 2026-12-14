@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -25,7 +26,12 @@ const (
 	recallRejectedFmt = "[Memory] no stored memory matched %q well enough. %s shows weaker matches with their scores."
 
 	scopeProject = "project"
-	undatedLabel = "undated"
+	scopeShared  = "shared"
+	// sharedMemoryNote goes into the header of a block that holds a shared memory.
+	sharedMemoryNote = "A shared memory was stored from a different project. It can be wrong for this project."
+	// forgetSharedWarning follows the reply that deletes a shared memory.
+	forgetSharedWarning = "This was a shared memory: every project of the user has lost it."
+	undatedLabel        = "undated"
 	// replacedSeg marks a memory that a newer one replaced.
 	replacedSeg = "replaced"
 	// retiredFmt takes the document id of the replaced memory and its replacement. A rewrite gives
@@ -93,7 +99,7 @@ func (f *formatter) name() string {
 
 // block wraps entry lines in a delimited data block. The closing tag carries a nonce that
 // occurs in none of the lines, so stored text cannot end the block.
-func (f *formatter) block(lines string) (string, error) {
+func (f *formatter) block(lines string, shared bool) (string, error) {
 	for range maxNonceTries {
 		n, err := f.nonce()
 		if err != nil {
@@ -106,6 +112,9 @@ func (f *formatter) block(lines string) (string, error) {
 		var b strings.Builder
 		project := f.name()
 		fmt.Fprintf(&b, memoryDataHeaderFmt+"\n", project)
+		if shared {
+			b.WriteString(sharedMemoryNote + "\n")
+		}
 		fmt.Fprintf(&b, "<%s-%s project=%q>\n", dataTag, n, project)
 		b.WriteString(lines)
 		b.WriteString(closing)
@@ -115,8 +124,8 @@ func (f *formatter) block(lines string) (string, error) {
 }
 
 // withBlock puts a lead line before the block of lines.
-func (f *formatter) withBlock(lead, lines string) (string, error) {
-	blk, err := f.block(lines)
+func (f *formatter) withBlock(lead, lines string, shared bool) (string, error) {
+	blk, err := f.block(lines, shared)
 	if err != nil {
 		return "", err
 	}
@@ -136,6 +145,9 @@ func cutRunes(s string, limit int) (shown string, total int, cut bool) {
 func cutMarker(h Hit, shown, total int) string {
 	if !h.HasDoc {
 		return fmt.Sprintf("[cut: %d of %d chars]", shown, total)
+	}
+	if h.Scope == scopeShared {
+		return fmt.Sprintf("[cut: %d of %d chars; full text: %s id=%d scope=%s]", shown, total, getToolName, h.DocID, scopeShared)
 	}
 	return fmt.Sprintf("[cut: %d of %d chars; full text: %s id=%d]", shown, total, getToolName, h.DocID)
 }
@@ -192,7 +204,7 @@ func (f *formatter) search(query string, hits []Hit) (string, error) {
 	for i, h := range hits {
 		fmt.Fprintf(&b, "%d. %s\n", i+1, entry(h, searchSnippetLen, fmt.Sprintf(scoreSegFmt, h.Score)))
 	}
-	return f.withBlock(fmt.Sprintf("Found %d memory item(s) for %q:", len(hits), query), b.String())
+	return f.withBlock(fmt.Sprintf("Found %d memory item(s) for %q:", len(hits), query), b.String(), anyShared(hits))
 }
 
 func (f *formatter) recall(query string, hits []Hit) (string, error) {
@@ -203,7 +215,7 @@ func (f *formatter) recall(query string, hits []Hit) (string, error) {
 	for i, h := range hits {
 		fmt.Fprintf(&b, "%d. %s\n", i+1, entry(h, recallSnippetLen, fmt.Sprintf(scoreSegFmt, h.Score)))
 	}
-	return f.withBlock(fmt.Sprintf("[Memory: %d relevant item(s)]", len(hits)), b.String())
+	return f.withBlock(fmt.Sprintf("[Memory: %d relevant item(s)]", len(hits)), b.String(), anyShared(hits))
 }
 
 func (f *formatter) related(id int, res RelatedResult) (string, error) {
@@ -229,12 +241,21 @@ func (f *formatter) related(id int, res RelatedResult) (string, error) {
 		}
 		b.WriteString("\n")
 	}
-	return f.withBlock(lead+fmt.Sprintf("[Memory: %d item(s) related to #%d]", len(res.Hits), id), b.String())
+	shared := false
+	for _, h := range res.Hits {
+		shared = shared || h.Scope == scopeShared
+	}
+	return f.withBlock(lead+fmt.Sprintf("[Memory: %d item(s) related to #%d]", len(res.Hits), id), b.String(), shared)
+}
+
+// anyShared reports whether a result holds a shared memory.
+func anyShared(hits []Hit) bool {
+	return slices.ContainsFunc(hits, func(h Hit) bool { return h.Scope == scopeShared })
 }
 
 // hit adapts a recent item to the common memory shape.
 func (it RecentItem) hit() Hit {
-	h := Hit{DocID: it.DocID, HasDoc: true, Text: it.Text}
+	h := Hit{DocID: it.DocID, HasDoc: true, Text: it.Text, Scope: it.Scope}
 	h.setMeta(it.Meta, it.Meta != nil)
 	h.Replaced = it.Replaced
 	return h
@@ -245,7 +266,11 @@ func (f *formatter) recent(items []RecentItem, total int) (string, error) {
 	for i, it := range items {
 		fmt.Fprintf(&b, "%d. %s\n", i+1, entry(it.hit(), recallSnippetLen))
 	}
-	return f.withBlock(fmt.Sprintf("[Memory: %d recent item(s) out of %d total documents]", len(items), total), b.String())
+	shared := false
+	for _, it := range items {
+		shared = shared || it.Scope == scopeShared
+	}
+	return f.withBlock(fmt.Sprintf("[Memory: %d recent item(s) out of %d total documents]", len(items), total), b.String(), shared)
 }
 
 func (f *formatter) forgetCandidates(query string, hits []Hit) (string, error) {
@@ -258,24 +283,31 @@ func (f *formatter) forgetCandidates(query string, hits []Hit) (string, error) {
 	}
 	lead := fmt.Sprintf("Nothing was deleted. Found %d candidate(s) for %q. To delete one, call %s again with the id of that memory:",
 		len(hits), query, forgetToolName)
-	return f.withBlock(lead, b.String())
+	if anyShared(hits) {
+		lead += " (for a shared memory, pass scope=shared too)"
+	}
+	return f.withBlock(lead, b.String(), anyShared(hits))
 }
 
 func (f *formatter) forgot(h Hit, chunks int) (string, error) {
-	return f.withBlock(fmt.Sprintf("Forgot memory %s (%d chunk(s)):", hitLabel(h), chunks), entry(h, forgetSnippetLen)+"\n")
+	lead := fmt.Sprintf("Forgot memory %s (%d chunk(s)):", hitLabel(h), chunks)
+	if h.Scope == scopeShared {
+		lead += " " + forgetSharedWarning
+	}
+	return f.withBlock(lead, entry(h, forgetSnippetLen)+"\n", h.Scope == scopeShared)
 }
 
 func (f *formatter) duplicate(h Hit) (string, error) {
 	lead := fmt.Sprintf("Skipped — already stored as memory %s (similarity %.2f):", hitLabel(h), h.Score)
-	return f.withBlock(lead, entry(h, forgetSnippetLen)+"\n")
+	return f.withBlock(lead, entry(h, forgetSnippetLen)+"\n", h.Scope == scopeShared)
 }
 
 func (f *formatter) get(h Hit) (string, error) {
 	if h.Replaced != nil {
 		lead := replacedLead(h.Replaced)
-		return f.withBlock(lead, entry(h, noCut)+"\n")
+		return f.withBlock(lead, entry(h, noCut)+"\n", h.Scope == scopeShared)
 	}
-	return f.block(entry(h, noCut) + "\n")
+	return f.block(entry(h, noCut)+"\n", h.Scope == scopeShared)
 }
 
 // replacedLead says that a memory was replaced, and when.
@@ -292,7 +324,7 @@ func (f *formatter) retiredReply(lead string, res StoreResult) (string, error) {
 	if res.Unlikely {
 		lead += "\n" + unlikelyReplaceNote
 	}
-	return f.withBlock(lead+"\n"+replacedMemoryLead, entry(*res.Retired, noCut)+"\n")
+	return f.withBlock(lead+"\n"+replacedMemoryLead, entry(*res.Retired, noCut)+"\n", res.Retired.Scope == scopeShared)
 }
 
 // stored renders the reply of memory_store.
@@ -313,7 +345,7 @@ func (f *formatter) stored(res StoreResult, index string) (string, error) {
 		}
 		lead := fmt.Sprintf("Stored memory %s in index %s. %d existing memory item(s) score high against it. %s",
 			res.ChunkID, index, len(res.Neighbours), neighbourNote)
-		return f.withBlock(lead, b.String())
+		return f.withBlock(lead, b.String(), anyShared(res.Neighbours))
 	}
 	return fmt.Sprintf("Stored memory %s in index %s.", res.ChunkID, index), nil
 }

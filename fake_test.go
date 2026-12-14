@@ -15,18 +15,23 @@ import (
 // fakeAPI is an in-memory graphAPI. Search ranks stored chunks by word
 // overlap with the query; fixed scores can be injected through scores.
 type fakeAPI struct {
-	tenants   map[string]bool
-	indexes   map[string]string  // index id -> owning tenant
-	scores    map[string]float32 // chunk text -> forced score
-	reranks   map[string]float32 // chunk text -> rerank score, given only to a rerank request
-	numDocs   map[string]int     // index id -> documents the index reports
-	calls     map[string]int     // requests by method name
-	docs      []*fakeDoc
-	searches  []graphann.SearchRequest
-	adds      []graphann.AddDocumentsRequest
-	mu        sync.Mutex
-	failTimes int // GetTenant failures before success
-	lookups   int // LookupEntry calls
+	tenants map[string]bool
+	indexes map[string]string  // index id -> owning tenant
+	scores  map[string]float32 // chunk text -> forced score
+	reranks map[string]float32 // chunk text -> rerank score, given only to a rerank request
+	numDocs map[string]int     // index id -> documents the index reports
+	calls   map[string]int     // requests by method name
+	docs    []*fakeDoc
+	// separate holds the documents of every index that does not use docs: a shared index, or a
+	// project index that a test registers with own.
+	separate map[string]*[]*fakeDoc
+	// searchIndexes lists the index id of each search, in order.
+	searchIndexes []string
+	searches      []graphann.SearchRequest
+	adds          []graphann.AddDocumentsRequest
+	mu            sync.Mutex
+	failTimes     int // GetTenant failures before success
+	lookups       int // LookupEntry calls
 	// novelEmpty answers a novel_only walk with nothing, as the server does when every
 	// memory is a direct neighbour of the source.
 	novelEmpty bool
@@ -41,6 +46,22 @@ type fakeDoc struct {
 	externalID string
 	chunks     []string
 	deleted    bool
+}
+
+// docsOf returns the documents of index ix. The shared index always has its own list.
+func (f *fakeAPI) docsOf(ix string) *[]*fakeDoc {
+	if f.separate == nil {
+		f.separate = map[string]*[]*fakeDoc{}
+	}
+	if d, ok := f.separate[ix]; ok {
+		return d
+	}
+	if strings.HasPrefix(ix, "i_"+sharedIndexName) {
+		d := &[]*fakeDoc{}
+		f.separate[ix] = d
+		return d
+	}
+	return &f.docs
 }
 
 func newFake() *fakeAPI {
@@ -65,6 +86,10 @@ func (f *fakeAPI) CreateTenant(_ context.Context, r graphann.CreateTenantRequest
 }
 
 func (f *fakeAPI) GetIndex(_ context.Context, tenantID, indexID string) (*graphann.Index, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.tally("GetIndex")
+	f.tally("GetIndex " + indexID)
 	if owner, ok := f.indexes[indexID]; ok && owner == tenantID {
 		return &graphann.Index{ID: indexID, NumDocs: f.numDocs[indexID]}, nil
 	}
@@ -72,6 +97,9 @@ func (f *fakeAPI) GetIndex(_ context.Context, tenantID, indexID string) (*grapha
 }
 
 func (f *fakeAPI) ListIndexes(_ context.Context, tenantID string) (*graphann.ListIndexesResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.tally("ListIndexes")
 	out := &graphann.ListIndexesResponse{}
 	for id, owner := range f.indexes {
 		if owner == tenantID {
@@ -93,14 +121,15 @@ func (f *fakeAPI) CreateIndex(_ context.Context, tenantID string, r graphann.Cre
 
 // AddDocuments keeps one live document per external id when a document sets Upsert, and gives
 // each write a new numeric id, as the live server does.
-func (f *fakeAPI) AddDocuments(_ context.Context, _, _ string, r graphann.AddDocumentsRequest) (*graphann.AddDocumentsResponse, error) {
+func (f *fakeAPI) AddDocuments(_ context.Context, _, ix string, r graphann.AddDocumentsRequest) (*graphann.AddDocumentsResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.adds = append(f.adds, r)
+	dp := f.docsOf(ix)
 	resp := &graphann.AddDocumentsResponse{}
 	for _, d := range r.Documents {
 		if d.Upsert && d.ID != "" {
-			for _, old := range f.docs {
+			for _, old := range *dp {
 				if !old.deleted && old.externalID == d.ID {
 					old.deleted = true
 				}
@@ -110,9 +139,9 @@ func (f *fakeAPI) AddDocuments(_ context.Context, _, _ string, r graphann.AddDoc
 		if d.Metadata != nil && !f.dropMetadata {
 			doc.meta = jsonRoundTrip(d.Metadata)
 		}
-		f.docs = append(f.docs, doc)
+		*dp = append(*dp, doc)
 		resp.Added++
-		resp.ChunkIDs = append(resp.ChunkIDs, fmt.Sprintf("chunk-%d", len(f.docs)-1))
+		resp.ChunkIDs = append(resp.ChunkIDs, fmt.Sprintf("chunk-%d", len(*dp)-1))
 	}
 	return resp, nil
 }
@@ -140,12 +169,12 @@ func jsonRoundTrip(v any) map[string]any {
 }
 
 // LookupEntry returns the live document with external id ext and its metadata, or nil.
-func (f *fakeAPI) LookupEntry(_ context.Context, _, _, ext string) (*graphann.ListDocumentEntry, error) {
+func (f *fakeAPI) LookupEntry(_ context.Context, _, ix, ext string) (*graphann.ListDocumentEntry, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.lookups++
 	f.tally("LookupEntry")
-	for _, d := range f.docs {
+	for _, d := range *f.docsOf(ix) {
 		if !d.deleted && d.externalID == ext {
 			return &graphann.ListDocumentEntry{ID: ext, Text: strings.Join(d.chunks, " "), Metadata: d.meta}, nil
 		}
@@ -156,10 +185,12 @@ func (f *fakeAPI) LookupEntry(_ context.Context, _, _, ext string) (*graphann.Li
 // Search ranks by word overlap with the query. A related search ranks by overlap with the
 // source document's text, leaves the source out, and answers ErrNotFound for an unknown
 // external id, as the server does. A walk puts the source's best other match on each path.
-func (f *fakeAPI) Search(_ context.Context, _, _ string, r graphann.SearchRequest) (*graphann.SearchResponse, error) {
+func (f *fakeAPI) Search(_ context.Context, _, ix string, r graphann.SearchRequest) (*graphann.SearchResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.searches = append(f.searches, r)
+	f.searchIndexes = append(f.searchIndexes, ix)
+	docs := *f.docsOf(ix)
 	if f.blindSearch && r.RelatedTo == "" {
 		return &graphann.SearchResponse{}, nil
 	}
@@ -168,7 +199,7 @@ func (f *fakeAPI) Search(_ context.Context, _, _ string, r graphann.SearchReques
 	}
 	query, source := r.Query, -1
 	if r.RelatedTo != "" {
-		for id, d := range f.docs {
+		for id, d := range docs {
 			if !d.deleted && d.externalID == r.RelatedTo {
 				source, query = id, strings.Join(d.chunks, " ")
 			}
@@ -178,7 +209,7 @@ func (f *fakeAPI) Search(_ context.Context, _, _ string, r graphann.SearchReques
 		}
 	}
 	var all []graphann.SearchResult
-	for id, d := range f.docs {
+	for id, d := range docs {
 		if d.deleted || id == source {
 			continue
 		}
@@ -230,36 +261,38 @@ func (f *fakeAPI) Search(_ context.Context, _, _ string, r graphann.SearchReques
 	return &graphann.SearchResponse{Results: all, Total: len(all)}, nil
 }
 
-func (f *fakeAPI) GetDocument(_ context.Context, _, _ string, id int) (*graphann.DocumentResponse, error) {
+func (f *fakeAPI) GetDocument(_ context.Context, _, ix string, id int) (*graphann.DocumentResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.tally("GetDocument")
-	if id < 0 || id >= len(f.docs) || f.docs[id].deleted {
+	docs := *f.docsOf(ix)
+	if id < 0 || id >= len(docs) || docs[id].deleted {
 		return nil, graphann.ErrNotFound
 	}
-	out := &graphann.DocumentResponse{DocumentID: id, ExternalID: f.docs[id].externalID}
-	for i, c := range f.docs[id].chunks {
+	out := &graphann.DocumentResponse{DocumentID: id, ExternalID: docs[id].externalID}
+	for i, c := range docs[id].chunks {
 		out.Chunks = append(out.Chunks, graphann.DocumentChunk{Text: c, ChunkIndex: i})
 	}
 	return out, nil
 }
 
-func (f *fakeAPI) DeleteDocument(_ context.Context, _, _ string, id int) (*graphann.DeleteDocumentResponse, error) {
+func (f *fakeAPI) DeleteDocument(_ context.Context, _, ix string, id int) (*graphann.DeleteDocumentResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.tally("DeleteDocument")
-	if id < 0 || id >= len(f.docs) || f.docs[id].deleted {
+	docs := *f.docsOf(ix)
+	if id < 0 || id >= len(docs) || docs[id].deleted {
 		return nil, graphann.ErrNotFound
 	}
-	f.docs[id].deleted = true
-	return &graphann.DeleteDocumentResponse{DocumentID: id, DeletedChunks: len(f.docs[id].chunks)}, nil
+	docs[id].deleted = true
+	return &graphann.DeleteDocumentResponse{DocumentID: id, DeletedChunks: len(docs[id].chunks)}, nil
 }
 
-func (f *fakeAPI) GetLiveStats(context.Context, string, string) (*graphann.LiveStatsResponse, error) {
+func (f *fakeAPI) GetLiveStats(_ context.Context, _, ix string) (*graphann.LiveStatsResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.tally("GetLiveStats")
-	return &graphann.LiveStatsResponse{Documents: len(f.docs)}, nil
+	return &graphann.LiveStatsResponse{Documents: len(*f.docsOf(ix))}, nil
 }
 
 // rerankOf returns the rerank score of r, or the lowest score when it has none.

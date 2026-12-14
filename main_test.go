@@ -193,3 +193,15 @@ func TestStoreMetadataFlagOverridesEnv(t *testing.T) {
 		t.Error("an invalid flag value must be a parse error")
 	}
 }
+
+func TestCheckIndexName(t *testing.T) {
+	for in, wantErr := range map[string]bool{"proj": false, "graphann-shared": false, sharedIndexName: true, sharedIndexName + "_u-claude": true} {
+		err := checkIndexName(in)
+		if (err != nil) != wantErr {
+			t.Errorf("checkIndexName(%q) = %v, want error %v", in, err, wantErr)
+		}
+		if err != nil && !strings.Contains(err.Error(), "reserved for the shared memory") {
+			t.Errorf("error %q must name the reason", err)
+		}
+	}
+}

@@ -1424,3 +1424,267 @@ func TestFallbackRecordReadsFromPrefix(t *testing.T) {
 		t.Errorf("live documents = %d, want 1", got)
 	}
 }
+
+// sharedIndexKey is the index id of the shared memory of testTenant on the fake.
+var sharedIndexKey = "i_" + sharedIndexID(testTenant)
+
+// seedShared adds a document to the shared index of testTenant, creating the index and tenant on
+// the fake as an earlier process would have. A negative score leaves the ranking to word overlap.
+func seedShared(f *fakeAPI, ext, text string, score float32) int {
+	f.tenants["t_"+testTenant] = true
+	f.indexes[sharedIndexKey] = "t_" + testTenant
+	if score >= 0 {
+		f.scores[text] = score
+	}
+	d := f.docsOf(sharedIndexKey)
+	*d = append(*d, &fakeDoc{externalID: ext, chunks: []string{text}})
+	return len(*d) - 1
+}
+
+func sharedDocs(f *fakeAPI) []*fakeDoc { return *f.docsOf(sharedIndexKey) }
+
+func seedBothZero(f *fakeAPI) {
+	seedScored(f, "mem_p0", "project zero rule", 0.9)
+	seedShared(f, "mem_s0", "shared zero rule", 0.9)
+}
+
+func TestSharedIndexCreatedAtTheFirstSharedStore(t *testing.T) {
+	h := newHarness(t, nil)
+	toolText(t, h, toolStore, map[string]any{"text": "Project fact one"})
+	if _, ok := h.fake.indexes[sharedIndexKey]; ok {
+		t.Fatal("a project store must not create the shared index")
+	}
+	reply := toolText(t, h, toolStore, map[string]any{"text": "Always run gofmt before a commit", "scope": "shared"})
+	if !strings.Contains(reply, "Stored memory chunk-0 in index "+sharedIndexKey) {
+		t.Errorf("reply = %q, want the shared index named", reply)
+	}
+	if h.fake.indexes[sharedIndexKey] != "t_"+testTenant {
+		t.Errorf("indexes = %v, want %s created for the tenant", h.fake.indexes, sharedIndexKey)
+	}
+	if len(sharedDocs(h.fake)) != 1 || liveDocs(h.fake) != 1 {
+		t.Errorf("shared docs = %d, project docs = %d, want 1 and 1", len(sharedDocs(h.fake)), liveDocs(h.fake))
+	}
+	toolText(t, h, toolStore, map[string]any{"text": "Use conventional commits", "scope": "shared"})
+	creates := 0
+	for ix := range h.fake.indexes {
+		if strings.HasPrefix(ix, "i_"+sharedIndexName) {
+			creates++
+		}
+	}
+	if creates != 1 || len(sharedDocs(h.fake)) != 2 {
+		t.Errorf("shared indexes = %d, shared docs = %d, want 1 and 2", creates, len(sharedDocs(h.fake)))
+	}
+}
+
+func TestSharedStoreUsesTheSamePath(t *testing.T) {
+	t.Run("duplicate check, neighbours and replace run against the shared index", func(t *testing.T) {
+		h := newHarness(t, func(f *fakeAPI) {
+			seedShared(f, "mem_s0", "Prefer tabs over spaces", 0.9)
+			seedScored(f, "mem_p0", "Prefer tabs over spaces", 0.9) // the project holds the same text
+		})
+		reply := toolText(t, h, toolStore, map[string]any{"text": "Prefer tabs over spaces", "scope": "shared"})
+		if !strings.Contains(reply, "Skipped") || !strings.Contains(reply, "scope:shared") {
+			t.Errorf("a duplicate of a shared memory must be skipped and show scope:shared:\n%s", reply)
+		}
+		h.fake.scores["Always use tabs in Go files"] = 0.9
+		reply = toolText(t, h, toolStore, map[string]any{"text": "Always use tabs in Go files", "scope": "shared", "replaces": 0})
+		if !strings.Contains(reply, "marked as replaced") || !strings.Contains(reply, "scope:shared") {
+			t.Errorf("reply = %s", reply)
+		}
+		if liveDocs(h.fake) != 1 || h.fake.docs[0].deleted || h.fake.docs[0].meta[metaKeySupersededBy] != nil {
+			t.Error("the project record with the same id must stay untouched")
+		}
+		var marked int
+		for _, d := range sharedDocs(h.fake) {
+			if !d.deleted && d.meta[metaKeySupersededBy] != nil {
+				marked++
+			}
+		}
+		if marked != 1 {
+			t.Errorf("marked shared records = %d, want 1", marked)
+		}
+	})
+	t.Run("metadata mode writes the same format", func(t *testing.T) {
+		h := newHarness(t, nil)
+		h.mem.WithMetadataMode(true)
+		toolText(t, h, toolStore, map[string]any{"text": "Use conventional commits", "scope": "shared", "kind": "preference"})
+		docs := sharedDocs(h.fake)
+		if len(docs) != 1 || !strings.HasPrefix(docs[0].externalID, metadataIDPrefix) || docs[0].meta[metaKeyKind] != "preference" {
+			t.Errorf("shared docs = %+v", docs)
+		}
+	})
+}
+
+func TestScopeSelectsTheIndexOfAnId(t *testing.T) {
+	t.Run("get", func(t *testing.T) {
+		h := newHarness(t, seedBothZero)
+		if got := toolText(t, h, toolGet, map[string]any{"id": 0}); !strings.Contains(got, "project zero rule") || !strings.Contains(got, "scope:project") {
+			t.Errorf("default scope:\n%s", got)
+		}
+		got := toolText(t, h, toolGet, map[string]any{"id": 0, "scope": "shared"})
+		if !strings.Contains(got, "shared zero rule") || !strings.Contains(got, "scope:shared") || strings.Contains(got, "project zero") {
+			t.Errorf("shared scope:\n%s", got)
+		}
+		if !strings.Contains(got, sharedMemoryNote) {
+			t.Errorf("a block with a shared result needs the header sentence:\n%s", got)
+		}
+	})
+	t.Run("forget by id", func(t *testing.T) {
+		h := newHarness(t, seedBothZero)
+		reply := toolText(t, h, toolForget, map[string]any{"id": 0, "scope": "shared"})
+		if !strings.Contains(reply, "shared zero rule") || !sharedDocs(h.fake)[0].deleted || h.fake.docs[0].deleted {
+			t.Errorf("want only the shared record deleted:\n%s", reply)
+		}
+		if !strings.Contains(reply, forgetSharedWarning) {
+			t.Errorf("reply lacks the warning:\n%s", reply)
+		}
+	})
+	t.Run("related", func(t *testing.T) {
+		h := newHarness(t, func(f *fakeAPI) {
+			seedBothZero(f)
+			seedShared(f, "mem_s1", "shared one rule", 0.8)
+			seedScored(f, "mem_p1", "project one rule", 0.8)
+		})
+		got := toolText(t, h, toolRelated, map[string]any{"id": 0, "scope": "shared"})
+		if !strings.Contains(got, "shared one rule") || strings.Contains(got, "project one rule") || !strings.Contains(got, "scope:shared") {
+			t.Errorf("related must read the shared index only:\n%s", got)
+		}
+		for i, ix := range h.fake.searchIndexes {
+			if ix != sharedIndexKey {
+				t.Errorf("search %d went to %q, want the shared index", i, ix)
+			}
+		}
+	})
+	t.Run("an id that exists only in the project is unknown in the shared index", func(t *testing.T) {
+		h := newHarness(t, func(f *fakeAPI) {
+			seedBothZero(f)
+			seedScored(f, "mem_p1", "project one rule", 0.8)
+		})
+		res, _ := h.call(t, toolGet, map[string]any{"id": 1, "scope": "shared"})
+		if !res.IsError || !strings.Contains(resultText(t, res), "no memory with document id 1") {
+			t.Errorf("res = %+v", res)
+		}
+	})
+	t.Run("a scope that has no shared index yet is a clear error", func(t *testing.T) {
+		h := newHarness(t, func(f *fakeAPI) { seedScored(f, "mem_p0", "project zero rule", 0.9) })
+		for _, tool := range []string{toolGet, toolForget, toolRelated} {
+			res, _ := h.call(t, tool, map[string]any{"id": 0, "scope": "shared"})
+			if !res.IsError || !strings.Contains(resultText(t, res), "no shared memory exists yet") {
+				t.Errorf("%s: res = %+v", tool, res)
+			}
+		}
+		if _, ok := h.fake.indexes[sharedIndexKey]; ok {
+			t.Error("a read must not create the shared index")
+		}
+	})
+}
+
+func TestForgetOfASharedMemory(t *testing.T) {
+	t.Run("a query with scope shared lists candidates and deletes nothing", func(t *testing.T) {
+		h := newHarness(t, seedBothZero)
+		got := toolText(t, h, toolForget, map[string]any{"query": "zero rule", "scope": "shared"})
+		if !strings.Contains(got, "Nothing was deleted") || !strings.Contains(got, "shared zero rule") || strings.Contains(got, "project zero") {
+			t.Errorf("reply:\n%s", got)
+		}
+		if !strings.Contains(got, "scope=shared") {
+			t.Errorf("the reply must tell the agent to pass scope=shared with the id:\n%s", got)
+		}
+		if sharedDocs(h.fake)[0].deleted || h.fake.docs[0].deleted {
+			t.Error("a query must not delete")
+		}
+	})
+	t.Run("an id without scope deletes the project record", func(t *testing.T) {
+		h := newHarness(t, seedBothZero)
+		toolText(t, h, toolForget, map[string]any{"id": 0})
+		if !h.fake.docs[0].deleted || sharedDocs(h.fake)[0].deleted {
+			t.Error("the default scope must act on the project index only")
+		}
+	})
+	t.Run("the description warns", func(t *testing.T) {
+		for _, tool := range listTools(t, newHarness(t, nil).cs) {
+			if tool.Name == toolForget && !strings.Contains(tool.Description, "every project of the user loses it") {
+				t.Errorf("description = %q", tool.Description)
+			}
+		}
+	})
+}
+
+func TestInvalidScope(t *testing.T) {
+	cases := []struct {
+		args map[string]any
+		tool string
+	}{
+		{map[string]any{"text": "x fact"}, toolStore},
+		{map[string]any{"id": 0}, toolGet},
+		{map[string]any{"id": 0}, toolForget},
+		{map[string]any{"id": 0}, toolRelated},
+	}
+	for _, c := range cases {
+		for _, bad := range []string{"global", "Shared", "all", "projects", " "} {
+			t.Run(c.tool+" "+bad, func(t *testing.T) {
+				h := newHarness(t, seedBothZero)
+				args := map[string]any{"scope": bad}
+				for k, v := range c.args {
+					args[k] = v
+				}
+				res, _ := h.call(t, c.tool, args)
+				if !res.IsError || !strings.Contains(resultText(t, res), "scope must be project or shared") {
+					t.Errorf("res = %+v", res)
+				}
+				if len(h.fake.adds) != 0 || h.fake.docs[0].deleted || sharedDocs(h.fake)[0].deleted {
+					t.Error("an invalid scope must change nothing")
+				}
+			})
+		}
+	}
+}
+
+func TestSharedHitsAreLabelledAndUsable(t *testing.T) {
+	long := strings.Repeat("A long shared rule about commits. ", 20)
+	h := newHarness(t, func(f *fakeAPI) { seedShared(f, "mem_s0", long, 0.9) })
+	got := toolText(t, h, toolForget, map[string]any{"query": "commits", "scope": "shared"})
+	if !strings.Contains(got, "scope:shared") || !strings.Contains(got, "full text: memory_get id=0 scope=shared") {
+		t.Errorf("the cut marker must name the scope:\n%s", got)
+	}
+}
+
+func TestDefaultScopeRequestsAreUnchanged(t *testing.T) {
+	h := newHarness(t, func(f *fakeAPI) {
+		seedDoc(f, "mem_p0", "project zero rule")
+		seedDoc(f, "mem_p1", "project one rule")
+	})
+	start := func() map[string]int {
+		out := requestsOf(h.fake)
+		out["Search"], out["AddDocuments"], out["DeleteDocument"] = len(h.fake.searches), len(h.fake.adds), h.fake.calls["DeleteDocument"]
+		return out
+	}
+	cases := []struct {
+		args map[string]any
+		want map[string]int // requests added by the call
+		name string
+		tool string
+	}{
+		{map[string]any{"text": "A brand new fact about builds"}, map[string]int{"Search": 1, "AddDocuments": 1}, "store", toolStore},
+		{map[string]any{"id": 0}, map[string]int{"GetDocument": 1}, "get", toolGet},
+		{map[string]any{"id": 0}, map[string]int{"GetDocument": 1, "Search": 1}, "related", toolRelated},
+		{map[string]any{"query": "zero"}, map[string]int{"Search": 1}, "forget by query", toolForget},
+		{map[string]any{"id": 1}, map[string]int{"GetDocument": 1, "DeleteDocument": 1}, "forget by id", toolForget},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			before := start()
+			toolText(t, h, c.tool, c.args)
+			after := start()
+			for k := range after {
+				if got := after[k] - before[k]; got != c.want[k] {
+					t.Errorf("%s requests = %d, want %d", k, got, c.want[k])
+				}
+			}
+		})
+	}
+	for _, ix := range h.fake.searchIndexes {
+		if ix != "i_proj" {
+			t.Errorf("a default-scope call searched %q", ix)
+		}
+	}
+}
