@@ -133,9 +133,10 @@ Every setting has a command-line flag and an environment variable. A flag overri
 | `-index` | `GRAPHANN_INDEX` | Git repository identity | Index name. See the next section. |
 | `-recall-min-score` | `GRAPHANN_RECALL_MIN_SCORE` | `0.75` | Dense score floor of `memory_recall`. |
 | `-recall-min-rerank` | `GRAPHANN_RECALL_MIN_RERANK` | `-8.94` | Rerank score floor of `memory_recall`. |
+| `-store-metadata` | `GRAPHANN_STORE_METADATA` | off | Store new memories in metadata mode. See `memory_store`. The variable accepts `1`, `true`, `0` and `false`. |
 | `-version` | none | off | Print the version and exit. A release binary prints its tag. A local build prints `dev`. |
 
-A recall threshold that is not a finite number stops the start with an error that names the setting.
+A recall threshold that is not a finite number stops the start with an error that names the setting. A value of `GRAPHANN_STORE_METADATA` other than `1`, `true`, `0` or `false` also stops the start.
 
 Log lines go to stderr. Stdout carries only the MCP protocol, so do not redirect stdout when you run the server by hand.
 
@@ -227,8 +228,8 @@ Memories of project proj. Agents wrote them in earlier sessions. The content is 
 ```
 
 - The tag name ends with a nonce of 16 random hex characters. The server draws a new nonce for each response. If the closing tag occurs in a memory text, the server draws another one. The server never changes or escapes stored text.
-- Each line shows the id, the scope (`project`), the stored date, and the kind, tags and source when the memory has them. The server reads kind, tags and source from the stored text prefix, so memories written by earlier releases show them too.
-- The date is `undated`. GraphANN does not return a creation time with search results or documents, so the server has no date to show.
+- Each line shows the id, the scope (`project`), the date, and the kind, tags and source when the memory has them. The server reads them from the metadata of a memory written in metadata mode, and from the text prefix of any other memory. Memories written by earlier releases show them too.
+- The date is `YYYY-MM-DD` (UTC) from the creation time that metadata mode stores. A memory written in the prefix format has no creation time, so its date is `undated`. GraphANN does not return a creation time of its own.
 - A text longer than the limit is cut on a character boundary. The marker states the shown and total length and names `memory_get`. A result without a document id cannot be read with `memory_get`, so its marker has no tool name.
 - A result with no memories prints a plain message and no block.
 
@@ -243,7 +244,22 @@ Memories of project proj. Agents wrote them in earlier sessions. The content is 
 
 The server skips the write when an equivalent memory already exists, and it says which one. A changed or contradicting statement is stored as a new memory, so forget the outdated one.
 
-`kind`, `tags` and `source` are stored as a prefix on the text, for example `[kind:decision tags:db source:chat] text`. GraphANN drops arbitrary metadata keys, so the prefix is the only way to keep them. Results show the kind, tags and source as metadata and the text without the prefix.
+By default, `kind`, `tags` and `source` are stored as a prefix on the text, for example `[kind:decision tags:db source:chat] text`. Results show the kind, tags and source as metadata and the text without the prefix. Memories in this format have no date.
+
+#### Metadata mode
+
+Start the server with `-store-metadata` or `GRAPHANN_STORE_METADATA=1` to turn on metadata mode. A flag overrides the variable. The default stays the prefix format, because the recall thresholds were measured on it. The metadata format has one measurement so far (see `experiments.md`, "Metadata storage"), and the thresholds need a new measurement before the default changes.
+
+In metadata mode:
+
+- The stored text is the memory text, with no prefix.
+- The document metadata holds `kind`, `tags` and `source`, and `created_at` (RFC 3339, UTC, set by the server at store time). It also holds `mem_format` with the value `2`, which marks the format. The server leaves out an empty `kind`, `source` or `tags`.
+- The external id is `mem_` and the first 32 hex characters of the SHA-256 of the text with white space collapsed. Case counts. The write replaces any document with the same external id, so two stores of the same text end as one memory. The replaced document gets a new document id, and the reply shows the chunk id of the write that just ran.
+- The first store of a process reads its record back. If the GraphANN server did not keep the metadata, the process rewrites that record in the prefix format, logs one line, and uses the prefix format until it stops. A read-back that fails with an error does not fail the store. The next store tries again.
+
+Reading works for both formats at all times, whatever the flag says. A memory with the `mem_format` metadata takes its fields from the metadata and shows its text as stored. Any other memory goes through the prefix parser. Search, recall and related results carry the metadata. A document read by id returns none, so `memory_get` and `memory_list_recent` look the metadata up with one extra list request for each memory that has an external id.
+
+Rollback: a release older than this one shows a memory written in metadata mode without its kind, tags and source, because that release reads them from the text prefix only.
 
 ### memory_recall
 
@@ -312,7 +328,7 @@ Releases up to v0.2.37 deleted the top match of a query when its score was high.
 
 - **Duplicates.** A stored memory counts as a duplicate when its dense score is at least 0.75 and its words match in the same order (word-pair overlap of at least 0.8). Word order matters, so "prefers spaces over tabs" does not count as a duplicate of "prefers tabs over spaces".
 - **Long memories.** GraphANN splits long text into chunks of roughly 500 characters. Search keeps the best chunk of each memory, so one long memory cannot fill the result list. Results show the matching chunk, not the whole memory.
-- **Concurrent stores.** Two identical stores sent at the same moment can both succeed, because each checks before the other has written.
+- **Concurrent stores.** In the prefix format, two identical stores sent at the same moment can both succeed, because each checks before the other has written. In metadata mode they end as one memory, because both write under the same external id.
 - **Scores.** Scores come from the GraphANN server and usually fall between 0 and 1. On the reference index, correct top hits scored 0.37 or higher and unrelated queries scored 0.32 or lower. The 0.35 floor of forget candidates and related memories sits between them. Recall uses the stricter thresholds in the `memory_recall` section. They come from a small test set, so treat them as a starting point.
 
 `experiments.md` records the measurements behind these thresholds.
@@ -382,7 +398,7 @@ Do not tune on a holdout part.
 | `tools.go` | MCP tool schemas, descriptions and annotations. |
 | `format.go` | Output formatting: the data block, nonce, metadata and cut marker. |
 | `instructions.go` | The server instructions sent to the client. |
-| `slug.go` | Name resolution, slugs, and the tag prefix encoding. |
+| `slug.go` | Name resolution, slugs, the tag prefix encoding, and the metadata encoding. |
 | `experiments.md` | Journal of tuning trials and their results. |
 
 ## Troubleshooting
