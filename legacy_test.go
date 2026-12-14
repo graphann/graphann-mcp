@@ -53,19 +53,8 @@ func legacyLine(i int, scored bool) string {
 	return fmt.Sprintf("(#%d) [%s] %s", i, segs, d.body)
 }
 
-// legacyRecallLine is the line recall shows: the score, and match:weak below the weak range.
-func legacyRecallLine(i int) string {
-	d := legacyCorpus[i]
-	segs := fmt.Sprintf("score:%.3f ", d.score)
-	if float64(d.score) < recallWeakDense {
-		segs += weakMatchSeg + " "
-	}
-	segs += "scope:project date:undated"
-	if d.meta != "" {
-		segs += " " + d.meta
-	}
-	return fmt.Sprintf("(#%d) [%s] %s", i, segs, d.body)
-}
+// legacyRecallLine is the line recall shows: the score first, then the metadata.
+func legacyRecallLine(i int) string { return legacyLine(i, true) }
 
 func seedLegacy(f *fakeAPI) {
 	for _, d := range legacyCorpus {

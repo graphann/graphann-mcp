@@ -477,25 +477,3 @@ func TestSelectHitsIgnoresRerankWithoutRequest(t *testing.T) {
 		t.Errorf("hits = %d, want 1: a rerank score must not drop a result when none was requested", len(hits))
 	}
 }
-
-func TestMarkWeak(t *testing.T) {
-	tests := []struct {
-		name string
-		hit  Hit
-		want bool
-	}{
-		{"strong on both scores", Hit{Score: recallWeakDense + 0.01, Rerank: recallWeakRerank + 1, HasRerank: true}, false},
-		{"dense exactly at the edge is strong", Hit{Score: recallWeakDense, Rerank: recallWeakRerank, HasRerank: true}, false},
-		{"dense just below the edge is weak", Hit{Score: recallWeakDense - 0.0001, Rerank: 5, HasRerank: true}, true},
-		{"rerank just below the edge is weak", Hit{Score: 0.95, Rerank: recallWeakRerank - 0.0001, HasRerank: true}, true},
-		{"without a rerank score a strong dense score is strong", Hit{Score: 0.95}, false},
-		{"without a rerank score a low dense score is weak", Hit{Score: recallWeakDense - 0.05}, true},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := markWeak([]Hit{tc.hit})[0].Weak; got != tc.want {
-				t.Errorf("Weak = %v, want %v", got, tc.want)
-			}
-		})
-	}
-}

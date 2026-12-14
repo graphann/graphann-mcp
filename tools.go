@@ -97,7 +97,7 @@ func registerRecall(server *mcp.Server, mem *Memory, f *formatter, rc recallConf
 		Name: "memory_recall",
 		Description: "Call this at the start of a task, before you read code or plan, to load what earlier sessions stored about it. " +
 			"Returns the memories most relevant to the task description, best match first. " +
-			"It returns only strong matches, and labels a borderline one match:weak, which can be unrelated. " +
+			"It hides matches below its score thresholds, and shows the score of each result. " +
 			"For a specific question during the work, call memory_search instead.",
 		Annotations: readAnnotations(),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args RecallArgs) (*mcp.CallToolResult, any, error) {
@@ -112,7 +112,7 @@ func registerRecall(server *mcp.Server, mem *Memory, f *formatter, rc recallConf
 		if err != nil {
 			return errorResult(fmt.Sprintf("recall: %v", err)), nil, nil
 		}
-		return formatted(f.recall(q, markWeak(hits)))
+		return formatted(f.recall(q, hits))
 	})
 }
 

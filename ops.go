@@ -38,11 +38,6 @@ const (
 	// recallMinRerank is the rerank floor of memory_recall. It is the highest 2-decimal value that
 	// loses no answered dev query of evaluation set v2; measured on 2026-12-14.
 	recallMinRerank = -8.94
-	// recallWeakDense and recallWeakRerank mark the range where answered and unanswered queries
-	// overlap. On the dev part of evaluation set v2 (2026-12-14), the unanswered queries that pass
-	// the recall rule reach a top dense score of 0.8433 and a top rerank score of -0.3701.
-	recallWeakDense  = 0.8433
-	recallWeakRerank = -0.3701
 	// oversample multiplies k when fetching so per-document collapsing still
 	// fills k results.
 	oversample = 4
@@ -107,8 +102,6 @@ type Hit struct {
 	ChunkIndex int
 	HasDoc     bool
 	HasRerank  bool
-	// Weak marks a recall result in the range where answered and unanswered queries overlap.
-	Weak bool
 }
 
 func toHit(r graphann.SearchResult) Hit {
@@ -140,16 +133,6 @@ func collapseByDoc(hits []Hit) []Hit {
 		out = append(out, h)
 	}
 	return out
-}
-
-// markWeak sets Weak on each hit whose dense score is below recallWeakDense or whose rerank
-// score, when it has one, is below recallWeakRerank.
-func markWeak(hits []Hit) []Hit {
-	for i := range hits {
-		h := &hits[i]
-		h.Weak = h.Score < recallWeakDense || (h.HasRerank && h.Rerank < recallWeakRerank)
-	}
-	return hits
 }
 
 // Query searches memory and returns at most k hits.

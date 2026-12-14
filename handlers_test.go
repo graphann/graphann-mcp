@@ -447,8 +447,7 @@ func TestMemoryRecall(t *testing.T) {
 			contains: []string{
 				"[Memory: 2 relevant item(s)]",
 				"1. (#0) [score:0.900 scope:project date:undated kind:preference] tabs over spaces",
-				"2. (#1) [score:0.800 match:weak scope:project date:undated] postgres for billing",
-				weakMatchNote,
+				"2. (#1) [score:0.800 scope:project date:undated] postgres for billing",
 			},
 			absent: []string{"weather", "[kind:preference]"},
 		},
@@ -484,7 +483,7 @@ func TestMemoryRecall(t *testing.T) {
 			contains: []string{"2 relevant"},
 		},
 		{
-			name: "only weak matches yields the no-relevant-items text",
+			name: "only matches below the thresholds yield the rejected text",
 			seed: func(f *fakeAPI) { seedScored(f, memoryIDPrefix+"c", "weather is nice", scoreLow) },
 			args: map[string]any{"query": "tabs"},
 			contains: []string{
@@ -1146,17 +1145,4 @@ func TestOtherToolsKeepTheirRules(t *testing.T) {
 		name: "store probes for a duplicate without rerank", seed: seed,
 		args: map[string]any{"text": "a brand new fact"}, contains: []string{"Stored memory"}, check: noRerank,
 	}})
-}
-
-func TestRecallDescriptionNamesTheLabel(t *testing.T) {
-	h := newHarness(t, nil)
-	res, err := h.cs.ListTools(context.Background(), nil)
-	if err != nil {
-		t.Fatalf("ListTools: %v", err)
-	}
-	for _, tool := range res.Tools {
-		if tool.Name == toolRecall && !strings.Contains(tool.Description, weakMatchSeg) {
-			t.Errorf("recall description lacks %q: %s", weakMatchSeg, tool.Description)
-		}
-	}
 }

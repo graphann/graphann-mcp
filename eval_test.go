@@ -821,33 +821,25 @@ const (
 
 // recallScore is the outcome of the recall configuration against the baseline on one part.
 type recallScore struct {
-	weakDense, weakRerank float64
-	junk, mrr             float64
-	lost, nPassing        int
-	nResults, nWeak       int
+	maxDense, maxRerank float64
+	junk, mrr           float64
+	lost, nPassing      int
 }
 
 // recallMetrics scores recall. lost counts answered queries for which the baseline returned an
 // expected memory and recall returns none of the expected memories that the baseline returned.
 func recallMetrics(qs []setQuery, base, rec []setOutcome) recallScore {
-	s := recallScore{weakDense: math.Inf(-1), weakRerank: math.Inf(-1)}
+	s := recallScore{maxDense: math.Inf(-1), maxRerank: math.Inf(-1)}
 	g := scoreGroup(qs, rec)
 	s.junk, s.mrr = g.junk, g.mrr
 	for i, q := range qs {
-		for _, sc := range rec[i].scores {
-			h := markWeak([]Hit{{Score: sc.dense, Rerank: sc.rerank, HasRerank: sc.hasRerank}})[0]
-			s.nResults++
-			if h.Weak {
-				s.nWeak++
-			}
-		}
 		if len(q.want) == 0 {
 			if len(rec[i].keys) > 0 {
 				s.nPassing++
 				for _, sc := range rec[i].scores {
-					s.weakDense = math.Max(s.weakDense, sc.dense)
+					s.maxDense = math.Max(s.maxDense, sc.dense)
 					if sc.hasRerank {
-						s.weakRerank = math.Max(s.weakRerank, sc.rerank)
+						s.maxRerank = math.Max(s.maxRerank, sc.rerank)
 					}
 				}
 			}
@@ -876,8 +868,7 @@ func recallMetrics(qs []setQuery, base, rec []setOutcome) recallScore {
 func (s recallScore) lines(part string) []string {
 	return []string{
 		fmt.Sprintf("EVALSET %s recall-metrics junk=%.4f lost=%d dev_mrr=%.4f", part, s.junk, s.lost, s.mrr),
-		fmt.Sprintf("EVALSET %s recall-weak results=%d weak=%d", part, s.nResults, s.nWeak),
-		fmt.Sprintf("EVALSET %s recall-unanswered-pass n=%d max_dense=%.4f max_rerank=%.4f", part, s.nPassing, s.weakDense, s.weakRerank),
+		fmt.Sprintf("EVALSET %s recall-unanswered-pass n=%d max_dense=%.4f max_rerank=%.4f", part, s.nPassing, s.maxDense, s.maxRerank),
 	}
 }
 
@@ -954,22 +945,18 @@ func TestRecallMetrics(t *testing.T) {
 		base, rec              []setOutcome
 		wantJunk, wantMRR      float64
 		wantLost, wantNPassing int
-		wantResults            int
 	}{
-		{"recall keeps the answer and rejects the empty query", []setQuery{answered, empty}, []setOutcome{out("k1"), out("x")}, []setOutcome{out("k1"), out()}, 0, 1, 0, 0, 1},
-		{"recall loses an answer the baseline returned", []setQuery{answered}, []setOutcome{out("k1")}, []setOutcome{out()}, 0, 0, 1, 0, 0},
-		{"an answer the baseline missed is not lost", []setQuery{answered}, []setOutcome{out("x")}, []setOutcome{out()}, 0, 0, 0, 0, 0},
-		{"an empty query that returns a result is junk", []setQuery{empty}, []setOutcome{out("x")}, []setOutcome{out("x", "y")}, 1, 0, 0, 1, 2},
-		{"mrr uses the best rank", []setQuery{answered}, []setOutcome{out("k1")}, []setOutcome{out("x", "k1")}, 0, 0.5, 0, 0, 2},
+		{"recall keeps the answer and rejects the empty query", []setQuery{answered, empty}, []setOutcome{out("k1"), out("x")}, []setOutcome{out("k1"), out()}, 0, 1, 0, 0},
+		{"recall loses an answer the baseline returned", []setQuery{answered}, []setOutcome{out("k1")}, []setOutcome{out()}, 0, 0, 1, 0},
+		{"an answer the baseline missed is not lost", []setQuery{answered}, []setOutcome{out("x")}, []setOutcome{out()}, 0, 0, 0, 0},
+		{"an empty query that returns a result is junk", []setQuery{empty}, []setOutcome{out("x")}, []setOutcome{out("x", "y")}, 1, 0, 0, 1},
+		{"mrr uses the best rank", []setQuery{answered}, []setOutcome{out("k1")}, []setOutcome{out("x", "k1")}, 0, 0.5, 0, 0},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			s := recallMetrics(tc.qs, tc.base, tc.rec)
 			if s.junk != tc.wantJunk || s.mrr != tc.wantMRR || s.lost != tc.wantLost || s.nPassing != tc.wantNPassing {
 				t.Errorf("junk=%v mrr=%v lost=%d passing=%d, want %v %v %d %d", s.junk, s.mrr, s.lost, s.nPassing, tc.wantJunk, tc.wantMRR, tc.wantLost, tc.wantNPassing)
-			}
-			if s.nResults != tc.wantResults {
-				t.Errorf("results = %d, want %d", s.nResults, tc.wantResults)
 			}
 		})
 	}

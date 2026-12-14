@@ -20,9 +20,6 @@ const (
 	forgetToolName = "memory_forget"
 	searchToolName = "memory_search"
 
-	weakMatchSeg = "match:weak"
-	// weakMatchNote is the sentence that the recall header adds for a weak match.
-	weakMatchNote = "A weak match can be unrelated. Check it before you use it."
 	// recallRejectedFmt takes the query and the search tool name.
 	recallRejectedFmt = "[Memory] no stored memory matched %q well enough. %s shows weaker matches with their scores."
 
@@ -81,7 +78,7 @@ func (f *formatter) name() string {
 
 // block wraps entry lines in a delimited data block. The closing tag carries a nonce that
 // occurs in none of the lines, so stored text cannot end the block.
-func (f *formatter) block(lines string, notes ...string) (string, error) {
+func (f *formatter) block(lines string) (string, error) {
 	for range maxNonceTries {
 		n, err := f.nonce()
 		if err != nil {
@@ -93,11 +90,7 @@ func (f *formatter) block(lines string, notes ...string) (string, error) {
 		}
 		var b strings.Builder
 		project := f.name()
-		fmt.Fprintf(&b, memoryDataHeaderFmt, project)
-		for _, note := range notes {
-			b.WriteString(" " + note)
-		}
-		b.WriteString("\n")
+		fmt.Fprintf(&b, memoryDataHeaderFmt+"\n", project)
 		fmt.Fprintf(&b, "<%s-%s project=%q>\n", dataTag, n, project)
 		b.WriteString(lines)
 		b.WriteString(closing)
@@ -107,8 +100,8 @@ func (f *formatter) block(lines string, notes ...string) (string, error) {
 }
 
 // withBlock puts a lead line before the block of lines.
-func (f *formatter) withBlock(lead, lines string, notes ...string) (string, error) {
-	blk, err := f.block(lines, notes...)
+func (f *formatter) withBlock(lead, lines string) (string, error) {
+	blk, err := f.block(lines)
 	if err != nil {
 		return "", err
 	}
@@ -179,13 +172,9 @@ func (f *formatter) recall(query string, hits []Hit) (string, error) {
 	}
 	var b strings.Builder
 	for i, h := range hits {
-		segs := []string{fmt.Sprintf(scoreSegFmt, h.Score)}
-		if h.Weak {
-			segs = append(segs, weakMatchSeg)
-		}
-		fmt.Fprintf(&b, "%d. %s\n", i+1, entry(h, recallSnippetLen, segs...))
+		fmt.Fprintf(&b, "%d. %s\n", i+1, entry(h, recallSnippetLen, fmt.Sprintf(scoreSegFmt, h.Score)))
 	}
-	return f.withBlock(fmt.Sprintf("[Memory: %d relevant item(s)]", len(hits)), b.String(), weakMatchNote)
+	return f.withBlock(fmt.Sprintf("[Memory: %d relevant item(s)]", len(hits)), b.String())
 }
 
 func (f *formatter) related(id int, res RelatedResult) (string, error) {

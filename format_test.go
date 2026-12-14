@@ -288,16 +288,14 @@ func TestEntryMetadata(t *testing.T) {
 // The cut marker, the header and the tags form the whole output the agent sees.
 func TestRecallOutputPinned(t *testing.T) {
 	text := "[kind:decision tags:db] " + strings.Repeat("x", recallSnippetLen+940)
-	weak := docHit(42, text)
-	weak.Weak = true
-	out, err := newFormatter("proj", counterNonce()).recall("q", []Hit{weak})
+	out, err := newFormatter("proj", counterNonce()).recall("q", []Hit{docHit(42, text)})
 	if err != nil {
 		t.Fatalf("recall: %v", err)
 	}
 	want := "[Memory: 1 relevant item(s)]\n" +
-		fmt.Sprintf(memoryDataHeaderFmt, "proj") + " " + weakMatchNote + "\n" +
+		fmt.Sprintf(memoryDataHeaderFmt, "proj") + "\n" +
 		`<memory-data-0000000000000001 project="proj">` + "\n" +
-		"1. (#42) [score:0.900 match:weak scope:project date:undated kind:decision tags:db] " + strings.Repeat("x", recallSnippetLen) +
+		"1. (#42) [score:0.900 scope:project date:undated kind:decision tags:db] " + strings.Repeat("x", recallSnippetLen) +
 		" [cut: 300 of 1240 chars; full text: memory_get id=42]\n" +
 		"</memory-data-0000000000000001>"
 	if out != want {
@@ -369,10 +367,10 @@ func TestGetOutputIsNotCut(t *testing.T) {
 	}
 }
 
-func TestRecallShowsScoreAndLabelInsideTheBlock(t *testing.T) {
-	strong, weak := docHit(1, "strong memory"), docHit(2, "weak memory")
-	strong.Score, weak.Score, weak.Weak = 0.912, 0.801, true
-	out, err := newFormatter("proj", counterNonce()).recall("q", []Hit{strong, weak})
+func TestRecallShowsScoreInsideTheBlock(t *testing.T) {
+	first, second := docHit(1, "first memory"), docHit(2, "second memory")
+	first.Score, second.Score = 0.912, 0.801
+	out, err := newFormatter("proj", counterNonce()).recall("q", []Hit{first, second})
 	if err != nil {
 		t.Fatalf("recall: %v", err)
 	}
@@ -380,17 +378,10 @@ func TestRecallShowsScoreAndLabelInsideTheBlock(t *testing.T) {
 	if open < 0 {
 		t.Fatalf("no data block in\n%s", out)
 	}
-	header, block := out[:open], out[open:]
-	if !strings.Contains(header, weakMatchNote) {
-		t.Errorf("header lacks %q:\n%s", weakMatchNote, header)
-	}
-	for _, want := range []string{"1. (#1) [score:0.912 scope:project", "2. (#2) [score:0.801 match:weak scope:project"} {
-		if !strings.Contains(block, want) {
-			t.Errorf("block lacks %q:\n%s", want, block)
+	for _, want := range []string{"1. (#1) [score:0.912 scope:project", "2. (#2) [score:0.801 scope:project"} {
+		if !strings.Contains(out[open:], want) {
+			t.Errorf("block lacks %q:\n%s", want, out[open:])
 		}
-	}
-	if strings.Contains(block, "1. (#1) [score:0.912 match:weak") {
-		t.Errorf("a strong result carries the weak label:\n%s", block)
 	}
 }
 
