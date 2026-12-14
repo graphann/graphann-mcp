@@ -23,12 +23,23 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+// version is set at link time by GoReleaser; a local build reports "dev".
+var version = devVersion
+
+// devVersion marks a build without a release version.
+const devVersion = "dev"
+
 // defaultGraphANNURL is the fallback GraphANN base URL if $GRAPHANN_URL is
 // not set. Matches the production instance on the internal network.
-// version is the server build version, reported by -version and MCP initialize.
-const serverVersion = "0.3.0"
-
 const defaultGraphANNURL = "http://10.0.1.21:38888"
+
+// versionLine returns the -version output without a trailing newline.
+func versionLine() string {
+	if version == devVersion {
+		return "graphann-mcp " + devVersion
+	}
+	return "graphann-mcp v" + strings.TrimPrefix(version, "v")
+}
 
 func main() {
 	// Route all log output to stderr. stdio MCP uses stdout exclusively for
@@ -43,12 +54,12 @@ func main() {
 		"tenant friendly name (or $GRAPHANN_TENANT; defaults to $USER-claude)")
 	index := flag.String("index", resolveIndex(),
 		"index friendly name (or $GRAPHANN_INDEX; defaults to basename of $CLAUDE_PROJECT_DIR / $PWD)")
-	version := flag.Bool("version", false, "print version and exit")
+	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 
-	if *version {
+	if *showVersion {
 		// stdout is safe here: we're exiting before the MCP loop starts.
-		_, _ = os.Stdout.WriteString("graphann-mcp v" + serverVersion + "\n")
+		_, _ = os.Stdout.WriteString(versionLine() + "\n")
 		return
 	}
 
@@ -84,7 +95,7 @@ func main() {
 
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "graphann-memory",
-		Version: serverVersion,
+		Version: version,
 	}, nil)
 
 	registerStore(server, mem)

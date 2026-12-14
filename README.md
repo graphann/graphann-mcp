@@ -42,6 +42,8 @@ go build -o graphann-mcp .
 ./graphann-mcp -version
 ```
 
+A release binary prints its release tag, for example `graphann-mcp v0.2.10`. A local build prints `graphann-mcp dev`.
+
 Put the binary in a stable location. The example below uses the Claude Code plugin directory:
 
 ```sh
@@ -105,7 +107,7 @@ Every setting has a command-line flag and an environment variable. A flag overri
 | `-url` | `GRAPHANN_URL` | `http://10.0.1.21:38888` | Base URL of the GraphANN server. |
 | `-tenant` | `GRAPHANN_TENANT` | `<user>-claude` | Tenant name. See the next section. |
 | `-index` | `GRAPHANN_INDEX` | Project directory name | Index name. See the next section. |
-| `-version` | none | off | Print the version and exit. |
+| `-version` | none | off | Print the version and exit. A release binary prints its tag. A local build prints `dev`. |
 
 Log lines go to stderr. Stdout carries only the MCP protocol, so do not redirect stdout when you run the server by hand.
 
