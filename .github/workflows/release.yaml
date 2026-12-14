@@ -11,13 +11,85 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  packages: write
-  id-token: write
+  contents: read
 
+concurrency:
+  group: release-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
+# The jobs call the shared composite actions and pass each secret by name.
+# A reusable workflow of a different owner does not get `secrets: inherit`,
+# so the Homebrew tap token never reached the shared release workflow.
 jobs:
+  preflight:
+    name: Preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Check secrets and access
+        uses: lukaszraczylo/shared-actions/.github/actions/preflight@ffc1ad751f91a789cdf631245913c4e36978fa06 # main
+        with:
+          require: GITHUB_TOKEN,HOMEBREW_TAP_TOKEN
+          release-write: "true"
+          repo-access: lukaszraczylo/homebrew-taps
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+
+  test:
+    name: Test
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Run tests
+        uses: lukaszraczylo/shared-actions/.github/actions/go-test@ffc1ad751f91a789cdf631245913c4e36978fa06 # main
+        with:
+          go-version: "1.27.5"
+
+  version:
+    name: Calculate Version
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.semver.outputs.version }}
+      version_tag: ${{ steps.semver.outputs.version_tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - name: Calculate version
+        id: semver
+        uses: lukaszraczylo/shared-actions/.github/actions/semver@ffc1ad751f91a789cdf631245913c4e36978fa06 # main
+        with:
+          config-file: semver.yaml
+
   release:
-    uses: lukaszraczylo/shared-actions/.github/workflows/go-release.yaml@ffc1ad751f91a789cdf631245913c4e36978fa06 # main
-    with:
-      go-version: "1.27.5"
-    secrets: inherit
+    name: Release
+    needs: version
+    if: needs.version.outputs.version_tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.27.5"
+      - name: Run GoReleaser
+        uses: lukaszraczylo/shared-actions/.github/actions/goreleaser@ffc1ad751f91a789cdf631245913c4e36978fa06 # main
+        with:
+          version-tag: ${{ needs.version.outputs.version_tag }}
+          mode: full
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          homebrew-tap-token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
