@@ -256,6 +256,8 @@ const (
 	evalSetPartEnv     = "GRAPHANN_EVALSET_PART"
 	evalSetStoreEnv    = "GRAPHANN_EVALSET_STORE"
 	evalSetReplaceEnv  = "GRAPHANN_EVALSET_REPLACE"
+	evalSetSharedEnv   = "GRAPHANN_EVALSET_SHARED"
+	sharedKeyPrefix    = "shared:"
 	storePrefix        = "prefix"
 	storeMetadata      = "metadata"
 	partAll            = "all"
@@ -352,19 +354,19 @@ func evalSetConfigs() []setConfig {
 			return plainHits(hits), err
 		}},
 		{id: "recall", name: "RECALL (tools)", required: true, run: func(ctx context.Context, m *Memory, text string) ([]setHit, error) {
-			hits, err := m.Query(ctx, text, evalSetK, defaultRecallConfig().opts())
+			hits, _, err := m.QueryAcross(ctx, text, evalSetK, defaultRecallConfig().opts())
 			return plainHits(hits), err
 		}},
 		{id: "recall-ungated", name: "recall, rerank requested, no rerank floor", required: true, run: func(ctx context.Context, m *Memory, text string) ([]setHit, error) {
 			o := defaultRecallConfig().opts()
 			o.MinRerank = -math.MaxFloat64
-			hits, err := m.Query(ctx, text, evalSetK, o)
+			hits, _, err := m.QueryAcross(ctx, text, evalSetK, o)
 			return plainHits(hits), err
 		}},
 		{id: "recall-dense", name: "recall, dense floor only", required: true, run: func(ctx context.Context, m *Memory, text string) ([]setHit, error) {
 			o := defaultRecallConfig().opts()
 			o.Rerank = false
-			hits, err := m.Query(ctx, text, evalSetK, o)
+			hits, _, err := m.QueryAcross(ctx, text, evalSetK, o)
 			return plainHits(hits), err
 		}},
 		{id: "dense-nofloor", name: "dense, no floor", required: true, run: func(ctx context.Context, m *Memory, text string) ([]setHit, error) {
@@ -715,6 +717,62 @@ func evalReplace(v string) (bool, error) {
 	return false, fmt.Errorf("%s=%q: want 0 or 1", evalSetReplaceEnv, v)
 }
 
+// evalShared maps the value of GRAPHANN_EVALSET_SHARED to the switch that stores the shared set.
+func evalShared(v string) (bool, error) {
+	switch v {
+	case "", "0":
+		return false, nil
+	case "1":
+		return true, nil
+	}
+	return false, fmt.Errorf("%s=%q: want 0 or 1", evalSetSharedEnv, v)
+}
+
+// scopedOutcome is toOutcome for results that can come from the shared index. A document id is per
+// index, so a shared hit takes its key from sharedKeyOf and carries the shared prefix.
+func scopedOutcome(hits []setHit, keyOf, sharedKeyOf map[int]string) setOutcome {
+	var project []setHit
+	for _, h := range hits {
+		if h.Scope != scopeShared {
+			project = append(project, h)
+		}
+	}
+	o := toOutcome(hits, keyOf)
+	if len(project) == len(hits) {
+		return o
+	}
+	for i, h := range hits {
+		if h.Scope == scopeShared {
+			key := "unmapped"
+			if k, ok := sharedKeyOf[h.DocID]; ok && h.HasDoc {
+				key = k
+			}
+			o.keys[i] = sharedKeyPrefix + key
+		}
+	}
+	return o
+}
+
+// rankStats returns recall@n and MRR@n of the queries over their outcomes.
+func rankStats(qs []setQuery, outs []setOutcome, n int) (recall, mrr float64) {
+	if len(qs) == 0 {
+		return 0, 0
+	}
+	for i, q := range qs {
+		best := 0
+		for _, w := range q.want {
+			if r := rankOf(outs[i].keys, w); r > 0 && r <= n && (best == 0 || r < best) {
+				best = r
+			}
+		}
+		if best > 0 {
+			recall++
+			mrr += 1 / float64(best)
+		}
+	}
+	return recall / float64(len(qs)), mrr / float64(len(qs))
+}
+
 // docIDOf returns the document id of the memory with this text. The ids of retired records change,
 // so they are read from the index instead of counted.
 func docIDOf(ctx context.Context, m *Memory, text string) (int, error) {
@@ -742,6 +800,84 @@ func markerLine(ctx context.Context, part, format string, mems map[string]*Memor
 		}
 	}
 	return fmt.Sprintf("EVALSET %s store=%s replaced-marker-on-hit retired=%d seen=%d", part, format, len(retired), seen), nil
+}
+
+// storeSharedSet stores the shared set in the shared index and returns fresh Memory values for the
+// projects, as a restart gives them: a running process learns of a new shared index at its next
+// start. keyOf maps the shared document ids, which are numbered in store order, to memory keys.
+func storeSharedSet(ctx context.Context, sdk *graphann.Client, slug string, metadataMode bool, mems map[string]*Memory, keyOf map[int]string) (map[string]*Memory, error) {
+	target, err := mems[projectPay].forScope(ctx, scopeShared, true)
+	if err != nil {
+		return nil, fmt.Errorf("create shared index: %w", err)
+	}
+	for i, sm := range evalSharedMemories {
+		res, err := target.Store(ctx, sm.args)
+		if err != nil || res.Duplicate != nil {
+			return nil, fmt.Errorf("store %s: duplicate=%v err=%v", sm.key, res.Duplicate != nil, err)
+		}
+		keyOf[i] = sm.key
+	}
+	fresh := map[string]*Memory{}
+	for _, p := range []string{projectPay, projectApp} {
+		m := NewMemory(sdk, slug, evalSetIndexPrefix+p).WithMetadataMode(metadataMode)
+		if err := m.Ensure(ctx); err != nil {
+			return nil, fmt.Errorf("restart %s: %w", p, err)
+		}
+		if m.sharedMemory() == nil {
+			return nil, fmt.Errorf("restart %s: the shared index was not found", p)
+		}
+		fresh[p] = m
+	}
+	return fresh, nil
+}
+
+// sharedQueryLines asks each shared query from each project with recall and reports recall@5 and
+// MRR@5 per project.
+func sharedQueryLines(ctx context.Context, part string, mems map[string]*Memory, sharedKeyOf map[int]string) ([]string, error) {
+	var lines []string
+	for _, p := range []string{projectPay, projectApp} {
+		outs := make([]setOutcome, len(evalSharedQueries))
+		for i, q := range evalSharedQueries {
+			hits, _, err := mems[p].QueryAcross(ctx, q.text, evalSetK, defaultRecallConfig().opts())
+			if err != nil {
+				return nil, fmt.Errorf("shared query %q from %s: %w", q.text, p, err)
+			}
+			outs[i] = scopedOutcome(plainHits(hits), nil, sharedKeyOf)
+			lines = append(lines, fmt.Sprintf("EVALSET %s shared-query project=%s want=%s results=%s", part, p, q.want[0], strings.Join(outs[i].keys, ",")))
+		}
+		recall, mrr := rankStats(sharedWant(evalSharedQueries), outs, evalSetK)
+		lines = append(lines, fmt.Sprintf("EVALSET %s shared-queries project=%s n=%d recall5=%.4f mrr5=%.4f", part, p, len(outs), recall, mrr))
+	}
+	return lines, nil
+}
+
+// sharedWant returns the queries with the shared prefix on their expected keys.
+func sharedWant(qs []setQuery) []setQuery {
+	out := make([]setQuery, len(qs))
+	for i, q := range qs {
+		out[i] = q
+		out[i].want = []string{sharedKeyPrefix + q.want[0]}
+	}
+	return out
+}
+
+// sharedNoiseLines counts the shared results that the recall of the project queries returned.
+func sharedNoiseLines(part string, qs []setQuery, outs []setOutcome) []string {
+	results, shared, withShared := 0, 0, 0
+	for i := range qs {
+		n := 0
+		for _, k := range outs[i].keys {
+			results++
+			if strings.HasPrefix(k, sharedKeyPrefix) {
+				n++
+			}
+		}
+		shared += n
+		if n > 0 {
+			withShared++
+		}
+	}
+	return []string{fmt.Sprintf("EVALSET %s shared-noise queries=%d results=%d shared_results=%d queries_with_shared=%d", part, len(qs), results, shared, withShared)}
 }
 
 // scoreStats returns the count, minimum, mean and maximum of xs.
@@ -790,6 +926,10 @@ func TestEvalSet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	shared, err := evalShared(os.Getenv(evalSetSharedEnv))
+	if err != nil {
+		t.Fatal(err)
+	}
 	qs := queriesForPart(part)
 	ctx, cancel := context.WithTimeout(context.Background(), evalSetTimeout)
 	t.Cleanup(cancel)
@@ -814,6 +954,7 @@ func TestEvalSet(t *testing.T) {
 
 	// Document ids are issued in store order per index; the Get check below proves the mapping.
 	keyOf := map[string]map[int]string{projectPay: {}, projectApp: {}}
+	sharedKeyOf := map[int]string{}
 	// With replace on, a retire gives the older memory a new document id, so the ids are read back.
 	pairs := supersededPairs()
 	byKey := map[string]setMemory{}
@@ -859,7 +1000,18 @@ func TestEvalSet(t *testing.T) {
 		}
 	}
 
-	fmt.Printf("EVALSET %s store-format %s replace=%t\n", part, format, replace)
+	if shared {
+		var err error
+		if mems, err = storeSharedSet(ctx, sdk, slug, metadataMode, mems, sharedKeyOf); err != nil {
+			t.Fatal(err)
+		}
+		lines, err := sharedQueryLines(ctx, part, mems, sharedKeyOf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		printLines(lines)
+	}
+	fmt.Printf("EVALSET %s store-format %s replace=%t shared=%t\n", part, format, replace, shared)
 	if replace {
 		line, err := markerLine(ctx, part, format, mems, retired)
 		if err != nil {
@@ -892,7 +1044,7 @@ func TestEvalSet(t *testing.T) {
 				failed = true
 				break
 			}
-			outs[i] = toOutcome(hits, keyOf[q.project])
+			outs[i] = scopedOutcome(hits, keyOf[q.project], sharedKeyOf)
 		}
 		if !failed {
 			outcomes[c.id] = outs
@@ -942,6 +1094,9 @@ func TestEvalSet(t *testing.T) {
 		if p == partDev && !metadataMode {
 			m.check(t)
 		}
+	}
+	if shared {
+		printLines(sharedNoiseLines(part, qs, outcomes["recall"]))
 	}
 	for _, c := range ran {
 		fmt.Println(latencyLine(c.id, latency[c.id]))

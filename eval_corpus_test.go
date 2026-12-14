@@ -14,6 +14,9 @@ import (
 const (
 	projectPay = "pay" // a payments API written in Go
 	projectApp = "app" // a mobile app written in TypeScript
+	// projectShared names the shared set. It is not a project index: its memories go to the
+	// shared index of the evaluation tenant.
+	projectShared = "shared"
 
 	partDev     = "dev"
 	partHoldout = "holdout"
@@ -25,6 +28,7 @@ const (
 	classContradicted  = "contradicted"
 	classNoAnswer      = "no-answer"
 	classCrossProject  = "cross-project"
+	classShared        = "shared"
 	classMultiAnswer   = "multi-answer"
 	subNoAnswerDomain  = "domain"
 	subNoAnswerShort   = "short"
@@ -58,6 +62,27 @@ func withIDs(qs []setQuery) []setQuery {
 		qs[i].id = fmt.Sprintf("q%02d", i+1)
 	}
 	return qs
+}
+
+// evalSharedMemories are general rules that hold for both projects. They are not in the corpus
+// above, so its invariants stay as they were.
+var evalSharedMemories = []setMemory{
+	mem("shared-commit", projectShared, "preference", "Commit messages follow the conventional commits format: a type, an optional scope and a short summary."),
+	mem("shared-checks", projectShared, "preference", "Run the formatter and the linter before every commit, and never commit with failing checks."),
+	mem("shared-small", projectShared, "preference", "Prefer small pull requests that change one thing, because reviewers read them faster."),
+	mem("shared-secret", projectShared, "fact", "Never write a secret into a file. Keep secrets in the password manager and read them at run time."),
+	mem("shared-style", projectShared, "preference", "Write answers in plain, short sentences and name the file and the line when you point at code."),
+	mem("shared-delete", projectShared, "preference", "Ask before you delete files or branches that the user did not create in this session."),
+}
+
+// evalSharedQueries are asked from each project. Each one is answered by one shared memory.
+var evalSharedQueries = []setQuery{
+	{class: classShared, part: partDev, text: "what format should my commit message use", want: []string{"shared-commit"}},
+	{class: classShared, part: partDev, text: "what must pass before I commit", want: []string{"shared-checks"}},
+	{class: classShared, part: partDev, text: "how large should a pull request be", want: []string{"shared-small"}},
+	{class: classShared, part: partDev, text: "where do passwords and tokens belong", want: []string{"shared-secret"}},
+	{class: classShared, part: partDev, text: "how should I word my answers about code", want: []string{"shared-style"}},
+	{class: classShared, part: partDev, text: "may I remove a branch that I did not make", want: []string{"shared-delete"}},
 }
 
 func mem(key, project, kind, text string) setMemory {
@@ -658,5 +683,53 @@ func TestEvalReplaceEnv(t *testing.T) {
 	}
 	if _, err := evalReplace("yes"); err == nil {
 		t.Error("evalReplace(yes): want an error")
+	}
+}
+
+func TestEvalSharedCorpus(t *testing.T) {
+	if len(evalSharedMemories) != 6 || len(evalSharedQueries) != 6 {
+		t.Fatalf("memories = %d, queries = %d, want 6 and 6", len(evalSharedMemories), len(evalSharedQueries))
+	}
+	keys := map[string]bool{}
+	for _, m := range evalSharedMemories {
+		if keys[m.key] || !strings.HasPrefix(m.key, projectShared+"-") || m.project != projectShared {
+			t.Errorf("memory %q: duplicate key or wrong project %q", m.key, m.project)
+		}
+		keys[m.key] = true
+		for _, banned := range []string{"Ledgerline", "Pocketgarden", "payment", "garden"} {
+			if strings.Contains(strings.ToLower(m.args.Text), strings.ToLower(banned)) {
+				t.Errorf("shared memory %q is about one project (%q)", m.key, banned)
+			}
+		}
+	}
+	wanted := map[string]bool{}
+	for _, q := range evalSharedQueries {
+		if q.class != classShared || q.part != partDev || len(q.want) != 1 || !keys[q.want[0]] {
+			t.Errorf("query %q: class %q part %q want %v", q.text, q.class, q.part, q.want)
+		}
+		if wanted[q.want[0]] {
+			t.Errorf("memory %q answers two queries", q.want[0])
+		}
+		wanted[q.want[0]] = true
+	}
+}
+
+func TestSharedEnv(t *testing.T) {
+	for in, want := range map[string]bool{"": false, "0": false, "1": true} {
+		if got, err := evalShared(in); err != nil || got != want {
+			t.Errorf("evalShared(%q) = %v, %v, want %v", in, got, err, want)
+		}
+	}
+	if _, err := evalShared("yes"); err == nil {
+		t.Error("evalShared(yes): want an error")
+	}
+}
+
+func TestRankStats(t *testing.T) {
+	outs := []setOutcome{{keys: []string{"a", "w"}}, {keys: []string{"x", "y", "z", "q", "r", "w"}}, {keys: []string{"w"}}}
+	qs := []setQuery{{want: []string{"w"}}, {want: []string{"w"}}, {want: []string{"w"}}}
+	recall, mrr := rankStats(qs, outs, 5)
+	if recall != 2.0/3 || mrr != (0.5+0+1)/3 {
+		t.Errorf("recall = %v, mrr = %v", recall, mrr)
 	}
 }
