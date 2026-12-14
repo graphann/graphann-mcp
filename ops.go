@@ -53,6 +53,9 @@ const (
 	// group a memory's chunks and start a related search from it.
 	memoryIDPrefix = "mem_"
 	memoryIDBytes  = 16
+	// metadataIDPrefix marks the external id of a metadata-mode memory. Only these ids cost a
+	// metadata lookup, so a record with a mem_ id or none reads as cheaply as before.
+	metadataIDPrefix = "mem2_"
 	// stableIDHexLen is the length of the hash in the external id of a metadata-mode memory.
 	stableIDHexLen = 32
 	// metaLookupParallel bounds the metadata lookups of one memory_list_recent call.
@@ -276,7 +279,7 @@ func (m *Memory) put(ctx context.Context, doc graphann.Document) (StoreResult, e
 // with white space collapsed, so the same text always upserts one document.
 func stableMemoryID(text string) string {
 	sum := sha256.Sum256([]byte(strings.Join(strings.Fields(text), " ")))
-	return memoryIDPrefix + hex.EncodeToString(sum[:])[:stableIDHexLen]
+	return metadataIDPrefix + hex.EncodeToString(sum[:])[:stableIDHexLen]
 }
 
 // storeStable writes under the stable id with upsert. Until a process has checked that the server
@@ -453,10 +456,11 @@ func (m *Memory) Get(ctx context.Context, id int) (Hit, error) {
 }
 
 // metaOf returns the metadata of the memory with external id ext. A document read returns none,
-// so it takes one lookup by id. A memory without an external id is in prefix format, and a failed
-// lookup leaves the fields out; it is logged without memory text.
+// so it takes one lookup by id, but only for a metadata-mode id. Any other memory is in prefix
+// format. A failed lookup leaves the fields out; it is logged without memory text. A record that
+// the capability fallback rewrote keeps its id and has no marker, so it reads as prefix text.
 func (m *Memory) metaOf(ctx context.Context, ext string) (*memoryMeta, bool) {
-	if ext == "" || m.lookup == nil {
+	if !strings.HasPrefix(ext, metadataIDPrefix) || m.lookup == nil {
 		return nil, false
 	}
 	entry, err := m.lookup.LookupEntry(ctx, m.TenantID, m.IndexID, ext)
@@ -481,7 +485,9 @@ func (m *Memory) forgetByID(ctx context.Context, id int) (ForgetResult, error) {
 	if err != nil {
 		return ForgetResult{}, fmt.Errorf("forget: lookup failed: %w", err)
 	}
-	return m.deleteDoc(ctx, Hit{DocID: id, HasDoc: true, Text: joinChunks(doc.Chunks)})
+	h := Hit{DocID: id, HasDoc: true, Text: joinChunks(doc.Chunks)}
+	h.setMeta(m.metaOf(ctx, doc.ExternalID))
+	return m.deleteDoc(ctx, h)
 }
 
 func (m *Memory) deleteDoc(ctx context.Context, h Hit) (ForgetResult, error) {

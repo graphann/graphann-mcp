@@ -254,10 +254,10 @@ In metadata mode:
 
 - The stored text is the memory text, with no prefix.
 - The document metadata holds `kind`, `tags` and `source`, and `created_at` (RFC 3339, UTC, set by the server at store time). It also holds `mem_format` with the value `2`, which marks the format. The server leaves out an empty `kind`, `source` or `tags`.
-- The external id is `mem_` and the first 32 hex characters of the SHA-256 of the text with white space collapsed. Case counts. The write replaces any document with the same external id, so two stores of the same text end as one memory. The replaced document gets a new document id, and the reply shows the chunk id of the write that just ran.
-- The first store of a process reads its record back. If the GraphANN server did not keep the metadata, the process rewrites that record in the prefix format, logs one line, and uses the prefix format until it stops. A read-back that fails with an error does not fail the store. The next store tries again.
+- The external id is `mem2_` and the first 32 hex characters of the SHA-256 of the text with white space collapsed. Case counts. The write replaces any document with the same external id, so two stores of the same text end as one memory. The replaced document gets a new document id, and the reply shows the chunk id of the write that just ran.
+- The first store of a process reads its record back. If the GraphANN server did not keep the metadata, the process rewrites that record in the prefix format under the same `mem2_` id, logs one line, and uses the prefix format until it stops. A read-back that fails with an error does not fail the store. The next store tries again.
 
-Reading works for both formats at all times, whatever the flag says. A memory with the `mem_format` metadata takes its fields from the metadata and shows its text as stored. Any other memory goes through the prefix parser. Search, recall and related results carry the metadata. A document read by id returns none, so `memory_get` and `memory_list_recent` look the metadata up with one extra list request for each memory that has an external id.
+Reading works for both formats at all times, whatever the flag says. A memory with the `mem_format` metadata takes its fields from the metadata and shows its text as stored. Any other memory goes through the prefix parser. Search, recall and related results carry the metadata. A document read by id returns none, so `memory_get`, `memory_list_recent` and `memory_forget` with an `id` look the metadata up with one extra list request, but only for a memory whose external id starts with `mem2_`. A memory with a `mem_` id or with no external id costs no extra request.
 
 Rollback: a release older than this one shows a memory written in metadata mode without its kind, tags and source, because that release reads them from the text prefix only.
 
@@ -301,7 +301,7 @@ GraphANN has no time-ordered listing. The server walks document ids from newest 
 
 `hops` of 1 returns the memories most similar to memory `id`, with a score floor of 0.35. `hops` of 2 runs a GraphANN related walk: it goes through another memory and returns memories outside the direct neighbours, each with the memory it went through (`via #5`) and the number of paths that reached it. If the walk finds no memory outside the direct neighbours, the server walks again without that rule.
 
-Each new memory gets an external id (`mem_…`), which the walk starts from. A memory stored before this version has none: it is matched by its own text, one hop only, and the result says so.
+Each new memory gets an external id (`mem_…` in the prefix format, `mem2_…` in metadata mode), which the walk starts from. A memory stored before this version has none: it is matched by its own text, one hop only, and the result says so.
 
 ### memory_get
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -1198,9 +1199,9 @@ func mixedLine(i int, scored bool) string {
 }
 
 func seedMixed(f *fakeAPI) {
-	seedMeta(f, "mem_m1", "Deploys use ArgoCD", 0.90, metaDoc("2026-12-10T08:30:00Z", map[string]any{
+	seedMeta(f, metadataIDPrefix+"m1", "Deploys use ArgoCD", 0.90, metaDoc("2026-12-10T08:30:00Z", map[string]any{
 		metaKeyKind: "decision", metaKeyTags: []any{"ci", "deploy"}, metaKeySource: "chat"}))
-	seedMeta(f, "mem_m2", "[source:foo] bar", 0.85, metaDoc("2026-12-01T00:00:00Z", nil))
+	seedMeta(f, metadataIDPrefix+"m2", "[source:foo] bar", 0.85, metaDoc("2026-12-01T00:00:00Z", nil))
 	seedScored(f, "mem_old", "[kind:fact source:chat] Cluster runs Talos", 0.80)
 	seedScored(f, "", "[kind:todo] Rotate keys", 0.78)
 }
@@ -1269,7 +1270,7 @@ func TestGetLooksUpMetadataWithOneExtraRequest(t *testing.T) {
 		wantLookups int
 	}{
 		{"metadata record", mixedMetaFull, 1},
-		{"legacy record with external id", mixedLegacyExt, 1},
+		{"legacy record with external id", mixedLegacyExt, 0},
 		{"legacy record without external id", mixedLegacyNoExt, 0},
 	}
 	for _, c := range cases {
@@ -1293,5 +1294,116 @@ func TestGetKeepsTextWhenMetadataLookupFails(t *testing.T) {
 	}
 	if text := resultText(t, res); !strings.Contains(text, "Deploys use ArgoCD") || !strings.Contains(text, "date:undated") {
 		t.Errorf("want the text with an honest gap, got:\n%s", text)
+	}
+}
+
+// requestsOf returns the document requests the fake saw, by method.
+func requestsOf(f *fakeAPI) map[string]int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := map[string]int{}
+	for _, m := range []string{"GetLiveStats", "GetDocument", "LookupEntry"} {
+		out[m] = f.calls[m]
+	}
+	return out
+}
+
+func TestReadsCostNothingExtraForLegacyRecords(t *testing.T) {
+	seedN := func(prefix string, meta bool) func(*fakeAPI) {
+		return func(f *fakeAPI) {
+			for i := range 5 {
+				text := fmt.Sprintf("[kind:fact] memory number %d", i)
+				ext := fmt.Sprintf("%s%d", prefix, i)
+				if meta {
+					seedMeta(f, ext, text, 0.9, metaDoc("2026-12-10T08:30:00Z", nil))
+					continue
+				}
+				seedDoc(f, ext, text)
+			}
+		}
+	}
+	cases := []struct {
+		name string
+		seed func(*fakeAPI)
+		tool string
+		args map[string]any
+		want map[string]int
+	}{
+		// Release v0.8.21 made one stats request and one document read per record.
+		{"list_recent over 5 legacy mem_ records", seedN(memoryIDPrefix, false), toolListRecent, map[string]any{"k": 5},
+			map[string]int{"GetLiveStats": 1, "GetDocument": 5, "LookupEntry": 0}},
+		{"list_recent over 5 records without external id", seedN("", false), toolListRecent, map[string]any{"k": 5},
+			map[string]int{"GetLiveStats": 1, "GetDocument": 5, "LookupEntry": 0}},
+		{"list_recent over 3 mem2_ records", seedN(metadataIDPrefix, true), toolListRecent, map[string]any{"k": 3},
+			map[string]int{"GetLiveStats": 1, "GetDocument": 3, "LookupEntry": 3}},
+		{"get of a legacy record", seedN(memoryIDPrefix, false), toolGet, map[string]any{"id": 2},
+			map[string]int{"GetLiveStats": 0, "GetDocument": 1, "LookupEntry": 0}},
+		{"get of a mem2_ record", seedN(metadataIDPrefix, true), toolGet, map[string]any{"id": 2},
+			map[string]int{"GetLiveStats": 0, "GetDocument": 1, "LookupEntry": 1}},
+		{"forget by id of a legacy record", seedN(memoryIDPrefix, false), toolForget, map[string]any{"id": 2},
+			map[string]int{"GetLiveStats": 0, "GetDocument": 1, "LookupEntry": 0}},
+		{"forget by id of a mem2_ record", seedN(metadataIDPrefix, true), toolForget, map[string]any{"id": 2},
+			map[string]int{"GetLiveStats": 0, "GetDocument": 1, "LookupEntry": 1}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t, c.seed)
+			res, err := h.call(t, c.tool, c.args)
+			if err != nil || res.IsError {
+				t.Fatalf("%s: err=%v res=%+v", c.tool, err, res)
+			}
+			if got := requestsOf(h.fake); !reflect.DeepEqual(got, c.want) {
+				t.Errorf("requests = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+func TestForgetByIDShowsMetadataOfNewRecord(t *testing.T) {
+	h := newHarness(t, seedMixed)
+	res, err := h.call(t, toolForget, map[string]any{"id": mixedMetaFull})
+	if err != nil || res.IsError {
+		t.Fatalf("forget: err=%v res=%+v", err, res)
+	}
+	if want := mixedLine(mixedMetaFull, false) + "\n"; !strings.Contains(resultText(t, res), want) {
+		t.Errorf("missing %q\n%s", want, resultText(t, res))
+	}
+}
+
+// A fallback record keeps its mem2_ id with prefix text. Reads must show its fields from the
+// prefix, without an error log.
+func TestFallbackRecordReadsFromPrefix(t *testing.T) {
+	logs := captureLog(t)
+	f := newFake()
+	f.dropMetadata = true
+	mem, cs := newServerSession(t, f, "")
+	mem.WithMetadataMode(true)
+	h := &harness{fake: f, mem: mem, cs: cs}
+	if res, err := h.call(t, toolStore, map[string]any{"text": "Deploys use ArgoCD", "kind": "decision", "tags": []string{"ci"}}); err != nil || res.IsError {
+		t.Fatalf("store: err=%v res=%+v", err, res)
+	}
+	for _, tool := range []string{toolGet, toolListRecent} {
+		args := map[string]any{"id": 1}
+		if tool == toolListRecent {
+			args = nil
+		}
+		res, err := h.call(t, tool, args)
+		if err != nil || res.IsError {
+			t.Fatalf("%s: err=%v res=%+v", tool, err, res)
+		}
+		if want := "(#1) [scope:project date:undated kind:decision tags:ci] Deploys use ArgoCD\n"; !strings.Contains(resultText(t, res), want) {
+			t.Errorf("%s: missing %q\n%s", tool, want, resultText(t, res))
+		}
+	}
+	if strings.Contains(logs.String(), "lookup failed") {
+		t.Errorf("a missing marker must not log an error:\n%s", logs.String())
+	}
+	// Storing the same text again replaces the record: one document remains.
+	f.blindSearch = true
+	if _, err := h.call(t, toolStore, map[string]any{"text": "Deploys use ArgoCD", "kind": "decision", "tags": []string{"ci"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := liveDocs(f); got != 1 {
+		t.Errorf("live documents = %d, want 1", got)
 	}
 }

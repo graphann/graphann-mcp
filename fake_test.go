@@ -20,6 +20,7 @@ type fakeAPI struct {
 	scores    map[string]float32 // chunk text -> forced score
 	reranks   map[string]float32 // chunk text -> rerank score, given only to a rerank request
 	numDocs   map[string]int     // index id -> documents the index reports
+	calls     map[string]int     // requests by method name
 	docs      []*fakeDoc
 	searches  []graphann.SearchRequest
 	adds      []graphann.AddDocumentsRequest
@@ -116,6 +117,14 @@ func (f *fakeAPI) AddDocuments(_ context.Context, _, _ string, r graphann.AddDoc
 	return resp, nil
 }
 
+// tally counts one request. The caller holds mu.
+func (f *fakeAPI) tally(method string) {
+	if f.calls == nil {
+		f.calls = map[string]int{}
+	}
+	f.calls[method]++
+}
+
 // jsonRoundTrip returns v as the server stores and returns it: numbers become float64 and lists
 // become []any.
 func jsonRoundTrip(v any) map[string]any {
@@ -135,6 +144,7 @@ func (f *fakeAPI) LookupEntry(_ context.Context, _, _, ext string) (*graphann.Li
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.lookups++
+	f.tally("LookupEntry")
 	for _, d := range f.docs {
 		if !d.deleted && d.externalID == ext {
 			return &graphann.ListDocumentEntry{ID: ext, Text: strings.Join(d.chunks, " "), Metadata: d.meta}, nil
@@ -223,6 +233,7 @@ func (f *fakeAPI) Search(_ context.Context, _, _ string, r graphann.SearchReques
 func (f *fakeAPI) GetDocument(_ context.Context, _, _ string, id int) (*graphann.DocumentResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.tally("GetDocument")
 	if id < 0 || id >= len(f.docs) || f.docs[id].deleted {
 		return nil, graphann.ErrNotFound
 	}
@@ -246,6 +257,7 @@ func (f *fakeAPI) DeleteDocument(_ context.Context, _, _ string, id int) (*graph
 func (f *fakeAPI) GetLiveStats(context.Context, string, string) (*graphann.LiveStatsResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.tally("GetLiveStats")
 	return &graphann.LiveStatsResponse{Documents: len(f.docs)}, nil
 }
 

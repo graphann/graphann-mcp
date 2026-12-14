@@ -596,7 +596,7 @@ func TestStableMemoryID(t *testing.T) {
 			}
 		})
 	}
-	if got, want := stableMemoryID(base), "mem_77758b4b170b7e115db6c3ccfb46f021"; got != want {
+	if got, want := stableMemoryID(base), "mem2_77758b4b170b7e115db6c3ccfb46f021"; got != want {
 		t.Errorf("id = %q, want %q", got, want)
 	}
 }
@@ -712,7 +712,7 @@ func TestStoreCapabilityFallback(t *testing.T) {
 		if d.Metadata != nil {
 			metaWrites++
 		}
-		if !d.Upsert || !strings.HasPrefix(d.ID, memoryIDPrefix) {
+		if !d.Upsert || !strings.HasPrefix(d.ID, metadataIDPrefix) {
 			t.Errorf("document %+v: want a stable id with upsert", d)
 		}
 	}
