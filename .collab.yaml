@@ -1,0 +1,9 @@
+base: main
+gates:
+  - "go vet ./..."
+  - "go test -race ./..."
+generated:
+  - path: go.sum
+    regenerate: "go mod tidy"
+keep: ["docs/superpowers"]
+gate_timeout: 10m
