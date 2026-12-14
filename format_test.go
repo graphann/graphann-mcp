@@ -225,14 +225,14 @@ func TestCutMarker(t *testing.T) {
 	}{
 		{"exactly at the limit", strings.Repeat("a", limit), func(s string) Hit { return docHit(42, s) }, "", limit},
 		{"one over the limit", strings.Repeat("a", limit+1), func(s string) Hit { return docHit(42, s) },
-			fmt.Sprintf("[cut: %d of %d chars; full text: memory_get id=42]", limit, limit+1), limit},
+			fmt.Sprintf("[cut: %d chars shown; full text: memory_get id=42]", limit), limit},
 		{"multi-byte runes count as characters", strings.Repeat("é", limit+10), func(s string) Hit { return docHit(7, s) },
-			fmt.Sprintf("[cut: %d of %d chars; full text: memory_get id=7]", limit, limit+10), limit},
+			fmt.Sprintf("[cut: %d chars shown; full text: memory_get id=7]", limit), limit},
 		{"four-byte runes are not split", strings.Repeat("😀", limit+1), func(s string) Hit { return docHit(1, s) },
-			fmt.Sprintf("[cut: %d of %d chars; full text: memory_get id=1]", limit, limit+1), limit},
+			fmt.Sprintf("[cut: %d chars shown; full text: memory_get id=1]", limit), limit},
 		{"prefix does not count toward the length", "[kind:fact] " + strings.Repeat("a", limit), func(s string) Hit { return docHit(2, s) }, "", limit},
-		{"hit without a document id cannot name memory_get", strings.Repeat("a", limit+5), func(s string) Hit { return Hit{ChunkID: "c1", Text: s} },
-			fmt.Sprintf("[cut: %d of %d chars]", limit, limit+5), limit},
+		{"a hit without a document id says that the id is not available", strings.Repeat("a", limit+5), func(s string) Hit { return Hit{ChunkID: "c1", Text: s} },
+			fmt.Sprintf("[cut: %d chars shown; the full text is not available by id: call memory_search with a longer quote from this memory]", limit), limit},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -296,7 +296,7 @@ func TestRecallOutputPinned(t *testing.T) {
 		fmt.Sprintf(memoryDataHeaderFmt, "proj") + "\n" +
 		`<memory-data-0000000000000001 project="proj">` + "\n" +
 		"1. (#42) [score:0.900 scope:project date:undated kind:decision tags:db] " + strings.Repeat("x", recallSnippetLen) +
-		" [cut: 300 of 1240 chars; full text: memory_get id=42]\n" +
+		" [cut: 300 chars shown; full text: memory_get id=42]\n" +
 		"</memory-data-0000000000000001>"
 	if out != want {
 		t.Errorf("recall output =\n%s\nwant\n%s", out, want)
@@ -347,7 +347,7 @@ func TestSearchRelatedRecentLines(t *testing.T) {
 	})
 	t.Run("candidate text is cut with the cut marker", func(t *testing.T) {
 		out, _ := f.forgetCandidates("q", []Hit{docHit(4, strings.Repeat("z", 3*forgetSnippetLen))})
-		if !strings.Contains(out, fmt.Sprintf("[cut: %d of %d chars; full text: memory_get id=4]", forgetSnippetLen, 3*forgetSnippetLen)) {
+		if !strings.Contains(out, fmt.Sprintf("[cut: %d chars shown; full text: memory_get id=4]", forgetSnippetLen)) {
 			t.Errorf("candidates output:\n%s", out)
 		}
 	})
@@ -424,5 +424,69 @@ func TestEntryShowsReplaced(t *testing.T) {
 	plain, _ := f.get(Hit{DocID: 3, HasDoc: true, Text: "old"})
 	if strings.Contains(plain, "replaced") {
 		t.Errorf("get of an active memory = %q", plain)
+	}
+}
+
+func TestCutMarkerStatesNoTotal(t *testing.T) {
+	cases := []struct {
+		name string
+		want string
+		hit  Hit
+	}{
+		{"project hit", "[cut: 300 chars shown; full text: memory_get id=3]", Hit{DocID: 3, HasDoc: true}},
+		{"shared hit names the scope", "[cut: 300 chars shown; full text: memory_get id=3 scope=shared]", Hit{DocID: 3, HasDoc: true, Scope: scopeShared}},
+		{"hit without an id", "[cut: 300 chars shown; the full text is not available by id: call memory_search with a longer quote from this memory]", Hit{ChunkID: "c1"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := cutMarker(c.hit, 300)
+			if got != c.want {
+				t.Errorf("marker = %q, want %q", got, c.want)
+			}
+			if strings.Contains(got, " of ") {
+				t.Errorf("marker %q must not state a total", got)
+			}
+		})
+	}
+}
+
+func TestPartMarker(t *testing.T) {
+	f := newFormatter("proj", counterNonce())
+	cases := []struct {
+		name string
+		want string
+		hit  Hit
+	}{
+		{"a later chunk", "short [part of a longer memory; full text: memory_get id=5]", Hit{DocID: 5, HasDoc: true, ChunkIndex: 2, Text: "short"}},
+		{"a later chunk of a shared memory", "short [part of a longer memory; full text: memory_get id=5 scope=shared]", Hit{DocID: 5, HasDoc: true, ChunkIndex: 1, Scope: scopeShared, Text: "short"}},
+		{"the first chunk has no marker", "", Hit{DocID: 5, HasDoc: true, ChunkIndex: 0, Text: "short"}},
+		{"a hit without an id has no part marker", "", Hit{ChunkID: "c1", ChunkIndex: 3, Text: "short"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			out, _ := f.search("q", []Hit{c.hit})
+			if c.want != "" && !strings.Contains(out, c.want) {
+				t.Errorf("output lacks %q:\n%s", c.want, out)
+			}
+			if c.want == "" && strings.Contains(out, "[part of") {
+				t.Errorf("unexpected part marker:\n%s", out)
+			}
+		})
+	}
+}
+
+func TestGetShowsTheLimitLineOnlyForARebuiltText(t *testing.T) {
+	f := newFormatter("proj", counterNonce())
+	exact, _ := f.get(Hit{DocID: 1, HasDoc: true, Text: "text"})
+	if strings.Contains(exact, rebuiltTextLine) {
+		t.Errorf("an exact text must not carry the limit line:\n%s", exact)
+	}
+	rebuilt, _ := f.get(Hit{DocID: 1, HasDoc: true, Text: "text", Rebuilt: true})
+	if !strings.HasPrefix(rebuilt, rebuiltTextLine+"\n") {
+		t.Errorf("a rebuilt text needs the limit line first:\n%s", rebuilt)
+	}
+	both, _ := f.get(Hit{DocID: 1, HasDoc: true, Text: "text", Rebuilt: true, Replaced: &replacedMark{At: time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)}})
+	if !strings.Contains(both, rebuiltTextLine) || !strings.Contains(both, "was replaced on 2026-12-14") {
+		t.Errorf("both lines must show:\n%s", both)
 	}
 }

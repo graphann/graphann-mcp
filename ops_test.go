@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	graphann "github.com/graphann/graphann-client-go"
 )
@@ -1476,4 +1477,157 @@ func TestUndoAnAccidentalReplace(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestSplitLikeLive(t *testing.T) {
+	text := strings.Repeat("Paragraph with é and 日本語 text.\n", 40)
+	chunks, offsets := splitLikeLive(text)
+	if len(chunks) < 3 {
+		t.Fatalf("chunks = %d, want at least 3", len(chunks))
+	}
+	for i, c := range chunks {
+		if text[offsets[i][0]:offsets[i][1]] != c || !utf8.ValidString(c) {
+			t.Errorf("chunk %d does not match its offsets or breaks a character", i)
+		}
+		if i > 0 && offsets[i][0] >= offsets[i-1][1] {
+			t.Errorf("chunk %d does not overlap the one before", i)
+		}
+	}
+	if offsets[len(offsets)-1][1] != len(text) {
+		t.Error("the chunks must cover the whole text")
+	}
+}
+
+func TestRebuildChunks(t *testing.T) {
+	text := strings.Repeat("Line  one\twith  odd \nspace é 日本語.\n\n", 30)
+	chunks, offsets := splitLikeLive(text)
+	build := func(mut func([]graphann.DocumentChunk)) []graphann.DocumentChunk {
+		out := make([]graphann.DocumentChunk, len(chunks))
+		for i, c := range chunks {
+			out[i] = graphann.DocumentChunk{Text: c, ChunkIndex: i, Start: offsets[i][0], End: offsets[i][1]}
+		}
+		if mut != nil {
+			mut(out)
+		}
+		return out
+	}
+	tests := []struct {
+		name      string
+		want      string
+		in        []graphann.DocumentChunk
+		wantExact bool
+	}{
+		{"no chunks", "", nil, true},
+		{"one chunk", "only  one", []graphann.DocumentChunk{{Text: "only  one"}}, true},
+		{"overlapping chunks give the stored text", text, build(nil), true},
+		{"no offsets: joined with a space, not exact", "a  b c", []graphann.DocumentChunk{{Text: "a  b"}, {Text: "c"}}, false},
+		{"a gap between chunks is not exact", strings.Join(chunks, " "), build(func(c []graphann.DocumentChunk) { c[1].Start += 100 }), false},
+		{"an overlap that does not match is not exact", strings.Join(func() []string {
+			cs := slices.Clone(chunks)
+			cs[1] = "X" + cs[1][1:]
+			return cs
+		}(), " "), build(func(c []graphann.DocumentChunk) { c[1].Text = "X" + c[1].Text[1:] }), false},
+		{"a first chunk that does not start at 0 is not exact", strings.Join(chunks, " "), build(func(c []graphann.DocumentChunk) { c[0].Start = 5 }), false},
+		{"an offset range that does not fit the text is not exact", strings.Join(chunks, " "), build(func(c []graphann.DocumentChunk) { c[1].End += 7 }), false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, exact := rebuildChunks(tc.in)
+			if got != tc.want || exact != tc.wantExact {
+				t.Errorf("rebuild = (%.60q, %v), want (%.60q, %v)", got, exact, tc.want, tc.wantExact)
+			}
+		})
+	}
+}
+
+func TestGetKeepsTheTextOfALongMemory(t *testing.T) {
+	long := strings.Repeat("Deploys  use ArgoCD\ton the home cluster. \nSecond line, with é and 日本語.\n\n", 30)
+	for _, metadata := range []bool{false, true} {
+		t.Run(fmt.Sprintf("metadata mode %v", metadata), func(t *testing.T) {
+			h := newHarness(t, nil)
+			h.fake.splitLong = true
+			h.mem.WithMetadataMode(metadata)
+			toolText(t, h, toolStore, map[string]any{"text": long})
+			if n := len(h.fake.docs[0].chunks); n < 3 {
+				t.Fatalf("chunks = %d, want at least 3", n)
+			}
+			got := toolText(t, h, toolGet, map[string]any{"id": 0})
+			if !strings.Contains(got, strings.TrimSpace(long)) {
+				t.Errorf("memory_get changed the text of the memory:\n%.300s", got)
+			}
+			if strings.Contains(got, rebuiltTextLine) {
+				t.Errorf("an exact rebuild must not carry the limit line:\n%.300s", got)
+			}
+		})
+	}
+	t.Run("a document without offsets shows the limit line", func(t *testing.T) {
+		h := newHarness(t, func(f *fakeAPI) {
+			f.docs = append(f.docs, &fakeDoc{externalID: "mem_x", chunks: []string{"first  part", "second part"}})
+		})
+		got := toolText(t, h, toolGet, map[string]any{"id": 0})
+		if !strings.Contains(got, rebuiltTextLine) || !strings.Contains(got, "first  part second part") {
+			t.Errorf("get:\n%s", got)
+		}
+	})
+}
+
+func TestHitOfALongMemoryIsMarkedHonestly(t *testing.T) {
+	var b strings.Builder
+	for i := range 40 {
+		fmt.Fprintf(&b, "Rule %02d says that service%02d deploys through the pipeline%02d.\n", i, i, i)
+	}
+	long := strings.TrimSpace(b.String())
+	h := newHarness(t, nil)
+	h.fake.splitLong = true
+	toolText(t, h, toolStore, map[string]any{"text": long})
+	if n := len(h.fake.docs[0].chunks); n < 3 {
+		t.Fatalf("chunks = %d, want at least 3", n)
+	}
+	t.Run("a cut hit states no total", func(t *testing.T) {
+		got := toolText(t, h, toolForget, map[string]any{"query": "Rule 05 says that service05 deploys through the pipeline05."})
+		if !strings.Contains(got, "chars shown; full text: memory_get id=0]") || strings.Contains(got, "[cut: ") && strings.Contains(got, " of ") && strings.Contains(got, "chars; full") {
+			t.Errorf("forget candidates:\n%s", got)
+		}
+	})
+	t.Run("a hit from a later chunk says it is a part", func(t *testing.T) {
+		got := toolText(t, h, toolSearch, map[string]any{"query": "Rule 35 says that service35 deploys through the pipeline35."})
+		if !strings.Contains(got, "[part of a longer memory; full text: memory_get id=0]") {
+			t.Errorf("search:\n%s", got)
+		}
+	})
+	t.Run("memory_get returns the whole memory", func(t *testing.T) {
+		if got := toolText(t, h, toolGet, map[string]any{"id": 0}); !strings.Contains(got, long) {
+			t.Errorf("get lost text:\n%.300s", got)
+		}
+	})
+}
+
+func TestRetireKeepsTheTextOfALongMemory(t *testing.T) {
+	long := strings.Repeat("Old  deploy rule\twith odd space \nand é.\n\n", 30)
+	h := storeHarness(t, nil, true)
+	h.fake.splitLong = true
+	toolText(t, h, toolStore, map[string]any{"text": long})
+	toolText(t, h, toolStore, map[string]any{"text": "Deploys use ArgoCD on the home cluster", "replaces": 0})
+	var got string
+	for _, d := range liveWith(h.fake, "Old  deploy rule") {
+		if d.meta[metaKeySupersededBy] != nil {
+			got = strings.Join(d.chunks, "")
+			if d.offsets != nil {
+				got = rebuildForTest(d)
+			}
+		}
+	}
+	if got != strings.TrimSpace(long) {
+		t.Errorf("the retired text changed:\n%.200q\nwant\n%.200q", got, strings.TrimSpace(long))
+	}
+}
+
+// rebuildForTest rebuilds the text of a fake document from its offsets.
+func rebuildForTest(d *fakeDoc) string {
+	var chunks []graphann.DocumentChunk
+	for i, c := range d.chunks {
+		chunks = append(chunks, graphann.DocumentChunk{Text: c, Start: d.offsets[i][0], End: d.offsets[i][1]})
+	}
+	s, _ := rebuildChunks(chunks)
+	return s
 }

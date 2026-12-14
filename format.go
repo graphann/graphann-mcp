@@ -35,6 +35,9 @@ const (
 	// forgetSharedWarning follows the reply that deletes a shared memory.
 	forgetSharedWarning = "This was a shared memory: every project of the user has lost it."
 	undatedLabel        = "undated"
+	// rebuiltTextLine tells the reader that the server could not rebuild the exact text of a memory
+	// from its chunks, because the chunks carry no usable offsets.
+	rebuiltTextLine = "The text is rebuilt from chunks, and its white space can differ from what was stored."
 	// replacedSeg marks a memory that a newer one replaced.
 	replacedSeg = "replaced"
 	// retiredFmt takes the document id of the replaced memory and its replacement. A rewrite gives
@@ -145,14 +148,24 @@ func cutRunes(s string, limit int) (shown string, total int, cut bool) {
 	return string(r[:limit]), total, true
 }
 
-func cutMarker(h Hit, shown, total int) string {
+// cutMarker says that the shown text was cut. It names no total: a search hit is one chunk, so its
+// length is not the length of the memory, and the total would be too small.
+func cutMarker(h Hit, shown int) string {
 	if !h.HasDoc {
-		return fmt.Sprintf("[cut: %d of %d chars]", shown, total)
+		return fmt.Sprintf("[cut: %d chars shown; the full text is not available by id: call %s with a longer quote from this memory]", shown, searchToolName)
 	}
 	if h.Scope == scopeShared {
-		return fmt.Sprintf("[cut: %d of %d chars; full text: %s id=%d scope=%s]", shown, total, getToolName, h.DocID, scopeShared)
+		return fmt.Sprintf("[cut: %d chars shown; full text: %s id=%d scope=%s]", shown, getToolName, h.DocID, scopeShared)
 	}
-	return fmt.Sprintf("[cut: %d of %d chars; full text: %s id=%d]", shown, total, getToolName, h.DocID)
+	return fmt.Sprintf("[cut: %d chars shown; full text: %s id=%d]", shown, getToolName, h.DocID)
+}
+
+// partMarker says that a hit is one part of a longer memory and names the tool that returns the whole.
+func partMarker(h Hit) string {
+	if h.Scope == scopeShared {
+		return fmt.Sprintf("[part of a longer memory; full text: %s id=%d scope=%s]", getToolName, h.DocID, scopeShared)
+	}
+	return fmt.Sprintf("[part of a longer memory; full text: %s id=%d]", getToolName, h.DocID)
 }
 
 // fields returns the kind, tags, source and text of a memory in either format.
@@ -194,10 +207,14 @@ func entry(h Hit, limit int, extra ...string) string {
 	if source != "" {
 		segs = append(segs, "source:"+source)
 	}
-	shown, total, cut := cutRunes(body, limit)
+	shown, _, cut := cutRunes(body, limit)
 	out := fmt.Sprintf("(%s) [%s] %s", hitLabel(h), strings.Join(segs, " "), shown)
-	if cut {
-		out += " " + cutMarker(h, utf8.RuneCountInString(shown), total)
+	switch {
+	case cut:
+		out += " " + cutMarker(h, utf8.RuneCountInString(shown))
+	case h.HasDoc && h.ChunkIndex > 0:
+		// A later chunk is part of a longer memory, even when it is short enough to show whole.
+		out += " " + partMarker(h)
 	}
 	return out
 }
@@ -309,9 +326,15 @@ func (f *formatter) duplicate(h Hit) (string, error) {
 }
 
 func (f *formatter) get(h Hit) (string, error) {
+	var lead []string
+	if h.Rebuilt {
+		lead = append(lead, rebuiltTextLine)
+	}
 	if h.Replaced != nil {
-		lead := replacedLead(h.Replaced)
-		return f.withBlock(lead, entry(h, noCut)+"\n", h.Scope == scopeShared)
+		lead = append(lead, replacedLead(h.Replaced))
+	}
+	if len(lead) > 0 {
+		return f.withBlock(strings.Join(lead, "\n"), entry(h, noCut)+"\n", h.Scope == scopeShared)
 	}
 	return f.block(entry(h, noCut)+"\n", h.Scope == scopeShared)
 }

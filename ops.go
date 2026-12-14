@@ -118,6 +118,8 @@ type Hit struct {
 	ChunkIndex int
 	HasDoc     bool
 	HasRerank  bool
+	// Rebuilt is set when Text was joined from chunks without usable offsets, so its white space can differ.
+	Rebuilt bool
 }
 
 func toHit(r graphann.SearchResult) Hit {
@@ -733,7 +735,8 @@ func (m *Memory) Get(ctx context.Context, id int) (Hit, error) {
 	if err != nil {
 		return Hit{}, fmt.Errorf("get: lookup failed: %w", err)
 	}
-	h := Hit{DocID: id, HasDoc: true, Text: joinChunks(doc.Chunks), Scope: m.scopeName}
+	text, exact := rebuildChunks(doc.Chunks)
+	h := Hit{DocID: id, HasDoc: true, Text: text, Rebuilt: !exact, Scope: m.scopeName}
 	h.applyEntry(m.entryOf(ctx, doc.ExternalID))
 	return h, nil
 }
@@ -847,7 +850,46 @@ func (m *Memory) attachMeta(ctx context.Context, items []RecentItem, exts []stri
 	wg.Wait()
 }
 
+// joinChunks returns the text of a document from its chunks.
 func joinChunks(chunks []graphann.DocumentChunk) string {
+	text, _ := rebuildChunks(chunks)
+	return text
+}
+
+// rebuildChunks returns the text that was stored. GraphANN splits a long text into chunks that overlap
+// and carry byte offsets into the stored text, so the server removes the overlap by offset and the
+// result is the stored text exactly. A chunk list without usable offsets is joined with a space, and
+// exact is then false because the white space at a border can differ.
+func rebuildChunks(chunks []graphann.DocumentChunk) (text string, exact bool) {
+	if len(chunks) == 0 {
+		return "", true
+	}
+	if len(chunks) == 1 {
+		return chunks[0].Text, true
+	}
+	var b strings.Builder
+	pos := 0
+	for i, c := range chunks {
+		if c.End-c.Start != len(c.Text) || c.End <= 0 {
+			return joinWithSpace(chunks), false
+		}
+		overlap := pos - c.Start
+		if i == 0 {
+			overlap = 0
+			if c.Start != 0 {
+				return joinWithSpace(chunks), false
+			}
+		}
+		if overlap < 0 || overlap > len(c.Text) || (overlap > 0 && !strings.HasSuffix(b.String(), c.Text[:overlap])) {
+			return joinWithSpace(chunks), false
+		}
+		b.WriteString(c.Text[overlap:])
+		pos = c.End
+	}
+	return b.String(), true
+}
+
+func joinWithSpace(chunks []graphann.DocumentChunk) string {
 	var b strings.Builder
 	for i, ch := range chunks {
 		if i > 0 {
@@ -861,8 +903,8 @@ func joinChunks(chunks []graphann.DocumentChunk) string {
 // RelatedHit is a memory related to the source. Via lists the document ids a walk passed
 // through, and Support counts the walk paths that reached it.
 type RelatedHit struct {
+	Via []int
 	Hit
-	Via     []int
 	Support int
 }
 

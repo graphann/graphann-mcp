@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	graphann "github.com/graphann/graphann-client-go"
 )
@@ -34,6 +35,8 @@ type fakeAPI struct {
 	novelEmpty bool
 	// dropMetadata models a server that keeps no user metadata.
 	dropMetadata bool
+	// splitLong makes AddDocuments split a long text into chunks, as the live instance does.
+	splitLong bool
 	// blindSearch makes every plain text search return nothing, so a duplicate check misses.
 	blindSearch bool
 }
@@ -42,7 +45,40 @@ type fakeDoc struct {
 	meta       map[string]any
 	externalID string
 	chunks     []string
-	deleted    bool
+	// offsets holds the byte range of each chunk in the stored text. It is nil for a document that
+	// was not split, and GetDocument then reports no offsets.
+	offsets [][2]int
+	deleted bool
+}
+
+// Chunk sizes of the live instance, measured on 2026-12-14: chunks of about 400 bytes that overlap by
+// 49 bytes and carry byte offsets that point into the stored text.
+const (
+	fakeChunkBytes   = 400
+	fakeChunkOverlap = 49
+)
+
+// splitLikeLive splits text into overlapping chunks, never inside a character.
+func splitLikeLive(text string) (chunks []string, offsets [][2]int) {
+	if len(text) <= fakeChunkBytes {
+		return []string{text}, nil
+	}
+	for start := 0; start < len(text); {
+		end := min(start+fakeChunkBytes, len(text))
+		for end < len(text) && !utf8.RuneStart(text[end]) {
+			end--
+		}
+		chunks = append(chunks, text[start:end])
+		offsets = append(offsets, [2]int{start, end})
+		if end == len(text) {
+			break
+		}
+		start = end - fakeChunkOverlap
+		for start < len(text) && !utf8.RuneStart(text[start]) {
+			start++
+		}
+	}
+	return chunks, offsets
 }
 
 // docsOf returns the documents of index ix. The shared index always has its own list.
@@ -148,6 +184,9 @@ func (f *fakeAPI) AddDocuments(_ context.Context, _, ix string, r graphann.AddDo
 			}
 		}
 		doc := &fakeDoc{externalID: d.ID, chunks: []string{d.Text}}
+		if f.splitLong {
+			doc.chunks, doc.offsets = splitLikeLive(d.Text)
+		}
 		if d.Metadata != nil && !f.dropMetadata {
 			doc.meta = jsonRoundTrip(d.Metadata)
 		}
@@ -274,7 +313,11 @@ func (f *fakeAPI) GetDocument(_ context.Context, _, ix string, id int) (*graphan
 	}
 	out := &graphann.DocumentResponse{DocumentID: id, ExternalID: docs[id].externalID}
 	for i, c := range docs[id].chunks {
-		out.Chunks = append(out.Chunks, graphann.DocumentChunk{Text: c, ChunkIndex: i})
+		ch := graphann.DocumentChunk{Text: c, ChunkIndex: i}
+		if docs[id].offsets != nil {
+			ch.Start, ch.End = docs[id].offsets[i][0], docs[id].offsets[i][1]
+		}
+		out.Chunks = append(out.Chunks, ch)
 	}
 	return out, nil
 }
