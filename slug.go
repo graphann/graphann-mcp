@@ -59,13 +59,8 @@ func resolveIndex() string {
 	if v := strings.TrimSpace(os.Getenv("GRAPHANN_INDEX")); v != "" {
 		return slugify(v)
 	}
-	for _, env := range []string{"CLAUDE_PROJECT_DIR", "PWD"} {
-		if v := strings.TrimSpace(os.Getenv(env)); v != "" {
-			return slugify(filepath.Base(v))
-		}
-	}
-	if cwd, err := os.Getwd(); err == nil {
-		return slugify(filepath.Base(cwd))
+	if dir := projectDir(); dir != "" {
+		return slugify(filepath.Base(dir))
 	}
 	return "default"
 }

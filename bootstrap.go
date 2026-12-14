@@ -34,6 +34,8 @@ type Memory struct {
 	TenantID   string
 	IndexID    string
 	indexDesc  string
+	legacySlug string
+	resolution string
 	mu         sync.Mutex
 	ready      bool
 }
@@ -49,6 +51,22 @@ func NewMemory(api graphAPI, tenantSlug, indexSlug string) *Memory {
 	}
 }
 
+// NewProjectMemory builds a Memory for a resolved project. Ensure uses the
+// legacy index when the tenant already has one, and the new name otherwise.
+func NewProjectMemory(api graphAPI, tenantSlug string, p projectIndex) *Memory {
+	m := NewMemory(api, tenantSlug, p.Slug)
+	m.legacySlug, m.resolution = p.Legacy, p.Resolution
+	return m
+}
+
+// bootstrapLine describes the chosen tenant and index for the startup log.
+// It holds only slugs and ids: never a remote URL.
+func (m *Memory) bootstrapLine() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return fmt.Sprintf("tenant=%s index=%s resolution=%s", m.TenantID, m.IndexID, m.resolution)
+}
+
 // Ensure runs the tenant + index lookup-or-create dance until it succeeds
 // once, then caches the result. Failures are not cached, so a transient
 // outage at startup does not poison the process. Safe for concurrent use.
@@ -58,9 +76,12 @@ func (m *Memory) Ensure(ctx context.Context) error {
 	if m.ready {
 		return nil
 	}
-	tenantID, indexID, err := bootstrap(ctx, m.Client, m.TenantSlug, m.IndexSlug, m.indexDesc)
+	tenantID, indexID, usedLegacy, err := bootstrapProject(ctx, m.Client, m.TenantSlug, m.IndexSlug, m.legacySlug, m.indexDesc)
 	if err != nil {
 		return err
+	}
+	if usedLegacy {
+		m.IndexSlug, m.resolution = m.legacySlug, resLegacy
 	}
 	m.TenantID, m.IndexID, m.ready = tenantID, indexID, true
 	return nil
@@ -75,15 +96,31 @@ func (m *Memory) Ensure(ctx context.Context) error {
 // "pending" until the first ingest, and the SDK retry policy absorbs the
 // later transition.
 func bootstrap(ctx context.Context, api graphAPI, tenantSlug, indexSlug, indexDesc string) (string, string, error) {
-	tenantID, err := ensureTenant(ctx, api, "t_"+tenantSlug, tenantSlug)
+	tenantID, indexID, _, err := bootstrapProject(ctx, api, tenantSlug, indexSlug, "", indexDesc)
+	return tenantID, indexID, err
+}
+
+// bootstrapProject is bootstrap with a legacy index name. When the tenant
+// already has the legacy index, it wins and usedLegacy is true.
+func bootstrapProject(ctx context.Context, api graphAPI, tenantSlug, indexSlug, legacySlug, indexDesc string) (tenantID, indexID string, usedLegacy bool, err error) {
+	tenantID, err = ensureTenant(ctx, api, "t_"+tenantSlug, tenantSlug)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
-	indexID, err := ensureIndex(ctx, api, tenantID, tenantSlug, indexSlug, indexDesc)
+	if legacySlug != "" && legacySlug != indexSlug {
+		id, found, lerr := findIndex(ctx, api, tenantID, tenantSlug, legacySlug)
+		if lerr != nil {
+			return "", "", false, lerr
+		}
+		if found {
+			return tenantID, id, true, nil
+		}
+	}
+	indexID, err = ensureIndex(ctx, api, tenantID, tenantSlug, indexSlug, indexDesc)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
-	return tenantID, indexID, nil
+	return tenantID, indexID, false, nil
 }
 
 func ensureTenant(ctx context.Context, api graphAPI, expectedID, slug string) (string, error) {
@@ -112,14 +149,9 @@ func ensureTenant(ctx context.Context, api graphAPI, expectedID, slug string) (s
 // qualified one on a conflict.
 func ensureIndex(ctx context.Context, api graphAPI, tenantID, tenantSlug, slug, desc string) (string, error) {
 	qualified := slugify(tenantSlug + "-" + slug)
-	for _, cand := range []string{slug, qualified} {
-		id, found, err := lookupIndex(ctx, api, tenantID, cand)
-		if err != nil {
-			return "", err
-		}
-		if found {
-			return id, nil
-		}
+	id, found, err := findIndex(ctx, api, tenantID, tenantSlug, slug)
+	if err != nil || found {
+		return id, err
 	}
 	for _, cand := range []string{slug, qualified} {
 		created, err := api.CreateIndex(ctx, tenantID, graphann.CreateIndexRequest{ID: cand, Name: slug, Description: desc})
@@ -145,6 +177,17 @@ func ensureIndex(ctx context.Context, api graphAPI, tenantID, tenantSlug, slug, 
 		return created.ID, nil
 	}
 	return "", fmt.Errorf("create index %q: no free id", slug)
+}
+
+// findIndex looks for an existing index: plain id first, then tenant-qualified.
+func findIndex(ctx context.Context, api graphAPI, tenantID, tenantSlug, slug string) (string, bool, error) {
+	for _, cand := range []string{slug, slugify(tenantSlug + "-" + slug)} {
+		id, found, err := lookupIndex(ctx, api, tenantID, cand)
+		if err != nil || found {
+			return id, found, err
+		}
+	}
+	return "", false, nil
 }
 
 func lookupIndex(ctx context.Context, api graphAPI, tenantID, slug string) (string, bool, error) {

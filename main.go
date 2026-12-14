@@ -7,8 +7,9 @@
 //
 // At launch the binary resolves a tenant (from $GRAPHANN_TENANT or
 // $USER-claude) and a per-project index (from $GRAPHANN_INDEX, otherwise
-// the basename of $CLAUDE_PROJECT_DIR or $PWD). Tenant and index are
-// auto-created on first use if missing. No other external state is kept.
+// a name derived from the git repository of $CLAUDE_PROJECT_DIR or $PWD).
+// Tenant and index are auto-created on first use if missing. No other
+// external state is kept.
 package main
 
 import (
@@ -53,7 +54,7 @@ func main() {
 	tenant := flag.String("tenant", resolveTenant(),
 		"tenant friendly name (or $GRAPHANN_TENANT; defaults to $USER-claude)")
 	index := flag.String("index", resolveIndex(),
-		"index friendly name (or $GRAPHANN_INDEX; defaults to basename of $CLAUDE_PROJECT_DIR / $PWD)")
+		"index friendly name (or $GRAPHANN_INDEX; defaults to an identity derived from the git repository)")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 
@@ -63,7 +64,15 @@ func main() {
 		return
 	}
 
-	log.Printf("start: url=%s tenant=%s index=%s", *url, *tenant, *index)
+	ctx := context.Background()
+	proj := resolveProject(ctx, execGit{})
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "index" {
+			proj = projectIndex{Slug: *index, Resolution: resEnv}
+		}
+	})
+
+	log.Printf("start: url=%s tenant=%s", *url, *tenant)
 
 	// Extend the SDK's default retry budget so the post-create
 	// "index_not_ready" window (live server typically settles within ~10s)
@@ -82,15 +91,15 @@ func main() {
 	}
 	defer func() { _ = sdk.Close() }()
 
-	mem := NewMemory(sdk, *tenant, *index)
+	mem := NewProjectMemory(sdk, *tenant, proj)
 
 	// Best-effort eager bootstrap so we surface connectivity / auth issues at
 	// startup rather than on the first tool call. Failures are logged but do
 	// not abort — tool handlers will retry and return a readable error.
-	if err := mem.Ensure(context.Background()); err != nil {
-		log.Printf("warning: initial bootstrap failed (will retry on first tool call): %v", err)
+	if err := mem.Ensure(ctx); err != nil {
+		log.Printf("warning: initial bootstrap failed (will retry on first tool call): index=%s resolution=%s: %v", proj.Slug, proj.Resolution, err)
 	} else {
-		log.Printf("bootstrap ok: tenant=%s index=%s", mem.TenantID, mem.IndexID)
+		log.Printf("bootstrap ok: %s", mem.bootstrapLine())
 	}
 
 	server := newServer(mem, randomNonce)
