@@ -659,3 +659,38 @@ The numbers are small: 6 shared queries, 30 dev queries, one run each.
 ### Known cost of a shared index
 
 A shared memory competes with the project memories for the same result slots. In the shared run 8 of 118 recall results were shared memories, in 7 of the 30 dev queries. Three of those queries have no answer in the project index: `q34` (no-answer) returned `shared-secret`, and `q45` and `q47` (cross-project) returned `shared-small` and `shared-checks`. A shared memory that scores above the floor is returned even when the project has no answer, so the junk rate of those queries does not fall. The server keeps the merge by score and does not hide the shared results. The header of each such block says that a shared memory can be wrong for this project.
+
+## Chunks of a long memory (GRAPH-416, 2026-12-14)
+
+Ticket: GRAPH-416. A search hit is one chunk of a memory, and `memory_get` joined chunks with a space. The probe stores one long memory in a throwaway tenant, reads it back with `GetDocument`, and compares the chunks with the text that was sent.
+
+### Command
+
+```
+GRAPHANN_CHUNKS=1 GRAPHANN_URL=http://127.0.0.1:38899 go test -run 'TestChunkProbe$' -count=1 -v .
+```
+
+The run went through the loopback forwarder. Client: `graphann-client-go` v0.13.0. `DocumentChunk` has the fields `Start` and `End`.
+Two runs, one tenant each, both confirmed deleted: `t_eval-1797255238102001000` (text of 2,464 bytes, ASCII only) and `t_eval-1797255267665700000` (text with `é`, `—`, `ï` and Japanese characters: 2,436 bytes and 2,316 characters in the prefix format). Each run stored the memory in the prefix format and in the metadata format. The text held double spaces, a blank line, a tab and a trailing space before a line break.
+
+### Result
+
+| item | prefix, ASCII | metadata, ASCII | prefix, non-ASCII | metadata, non-ASCII |
+|------|---------------|-----------------|-------------------|---------------------|
+| stored bytes | 2,464 | 2,452 | 2,436 | 2,424 |
+| chunks | 7 | 7 | 6 | 6 |
+| chunk lengths (bytes) | 360, 399 x4, 401 x2 | 348, 399 x4, 401 x2 | 414, 453 x4, 455 | 402, 453 x4, 455 |
+| chunks overlap | yes, 49 bytes | yes, 49 bytes | yes, 49 bytes | yes, 49 bytes |
+| chunks concatenated with no separator equal the text | no | no | no | no |
+| chunks carry offsets | yes | yes | yes | yes |
+| `text[Start:End]` equals the chunk, with bytes | yes | yes | yes | yes |
+| same, with characters | yes (ASCII) | yes (ASCII) | no | no |
+
+The offsets are byte offsets. Each chunk is an exact slice of the stored text, white space included. The chunks cover the whole text, and each starts 49 bytes before the end of the one before. No chunk breaks a character. In the prefix format the stored text includes the prefix, so the first chunk holds it.
+
+### What this means
+
+- The chunks lose no content and no white space. The overlap is the only difference from the stored text. `memory_get` now removes the overlap by byte offset and returns the stored text exactly. If a chunk list has no usable offsets, or an overlap that does not match, `memory_get` joins with a space as before and shows one fixed line that says so.
+- The metadata format needs no second copy of the text.
+- A chunk of about 400 bytes is shorter than the 400-character search limit in many cases, so a hit from a long memory is often not cut. A hit from a later chunk is therefore marked as a part of a longer memory. A hit from the first chunk cannot be told from a short memory, because the hit carries no chunk count. This is a known limit.
+- Two runs show one chunking. The numbers are small: one memory of each kind.
