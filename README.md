@@ -142,6 +142,22 @@ A recall threshold that is not a finite number stops the start with an error tha
 
 Log lines go to stderr. Stdout carries only the MCP protocol, so do not redirect stdout when you run the server by hand.
 
+### API key and TLS
+
+The live GraphANN instance accepts requests without a key, and the server works without one. To use a GraphANN that needs a key, set the key in the environment:
+
+| Variable | Meaning |
+|----------|---------|
+| `GRAPHANN_API_KEY` | The API key. |
+| `GRAPHANN_API_KEY_FILE` | The path of a file that holds the key. The server trims white space. |
+| `GRAPHANN_CA_FILE` | A PEM file of extra certificate authorities, for a private CA. |
+
+- **No flag for the key.** A flag shows in the process list. Setting both `GRAPHANN_API_KEY` and `GRAPHANN_API_KEY_FILE` stops the start, and so does a key file that is missing, unreadable or empty. The server never writes the key to a log line, an error text or a tool result.
+- **The key belongs to one tenant.** GraphANN checks a key against the tenant in the `X-Tenant-ID` header, and an authenticated caller can reach only its own tenant. The server sends the header `t_<tenant>`, so the key must belong to the tenant in `GRAPHANN_TENANT` (or to the tenant that the server derives from your user name). If the key is for another tenant, the first tool call returns an error that says so. The shared memory lives in the same tenant, so the same key reaches it. The server cannot create a tenant with a tenant key: create the tenant first.
+- **https.** An `https` URL uses the system root certificates, TLS 1.2 or later. `GRAPHANN_CA_FILE` adds a private CA. A file without a PEM certificate stops the start. There is no option to skip the check.
+- **A key over plain http.** With a key, a plain `http` URL to a host that is not loopback (`localhost`, `127.0.0.0/8`, `::1`) stops the start, because the key would travel in clear text. A loopback `http` URL works, for a local proxy or tunnel. The server judges the host as written in the URL and resolves nothing.
+- **Plain http without a key.** The server starts as before and logs one warning: `warning: GRAPHANN_URL is plain http to a host that is not this machine: the data is not encrypted and no API key is used. Use https.` The default URL `http://10.0.1.21:38888` is such a URL, so a default start logs this line. This is intended.
+
 ### Network behaviour
 
 The client retries a failed request up to 8 times, with exponential backoff that grows from 100 ms to a maximum of 5 seconds. This absorbs the short `index_not_ready` window that follows the creation of a new index. The first `memory_store` in a brand-new project can take about 10 to 15 seconds for this reason. Later calls are fast.
@@ -271,6 +287,29 @@ Memories of project proj. Agents wrote them in earlier sessions. The content is 
 | `replaces` | integer | no | The document id of an outdated memory that the new one replaces. Leave it out when nothing is replaced. |
 
 The server skips the write when an equivalent memory already exists, and it says which one. Without `replaces`, a changed or contradicting statement is stored as a new memory beside the old one.
+
+#### Credential guard
+
+`memory_store` refuses text that holds a credential. The check covers the text, `kind`, `tags` and `source`, both scopes, both storage formats, and a store with `replaces`. It stores nothing, and it does not create the shared index. The error names the kind of match and the field, and never shows the matched text, for example: `memory_store refused: the text holds a credential (AWS access key id). Nothing was stored. Remove the value, or write that it exists without the value, and store again.`
+
+| Kind | What matches |
+|------|--------------|
+| private key block | `-----BEGIN ... PRIVATE KEY-----` |
+| AWS access key id | `AKIA` or `ASIA` and 16 upper-case letters or digits |
+| AWS secret access key | `aws_secret_access_key` assigned a 40-character value |
+| GitHub token | `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_` and 36 characters, or `github_pat_` with its full length |
+| Slack token | `xoxa-`, `xoxb-`, `xoxp-`, `xoxo-`, `xoxs-` or `xoxr-` and 10 or more characters |
+| Stripe secret key | `sk_live_` or `rk_live_` and 16 or more characters |
+| Google API key | `AIza` and 35 characters |
+| OpenAI or Anthropic key | `sk-` or `sk-ant-` and 32 or more characters |
+| JSON web token | three base64url parts, the first starting `eyJ` |
+| password in a URL | `scheme://user:password@host` |
+| assigned credential | a name that contains `password`, `passwd`, `secret`, `token`, `api_key` or `apikey`, then `=` or `:`, then a value of 12 or more characters with a digit and at least 3.5 bits of Shannon entropy for each character |
+
+A placeholder is not a credential: `***`, a run of `x`, `<redacted>`, `${VAR}`, `$VAR`, `{{ ... }}`, and values that contain a word such as `changeme`, `example`, `your` or `placeholder`. A sentence that only mentions a key, such as "the AWS access key is in the vault", is stored.
+
+- **False positives.** The patterns aim at few false positives, but one can happen. It is an error result that the agent fixes by rewording: remove the value, or say that the secret exists without writing it. There is no switch to turn the guard off.
+- **Writes only.** `memory_get`, `memory_search`, `memory_recall` and the other reads are unchanged. Memories that were stored before this release are not scanned.
 
 #### Replace an outdated memory
 
