@@ -151,12 +151,22 @@ Names are converted to a safe identifier ("slug"). The slug is lower case, uses 
 **Index** is the first of these that applies:
 
 1. The `-index` flag or `GRAPHANN_INDEX`.
-2. The legacy index. The legacy name is the slug of the directory name of the main git worktree. If your tenant already has an index with this name, the server uses it. Memories that release 0.2.37 and earlier stored from the main checkout stay in use.
-3. The repository identity. If the repository has a remote `origin`, the name is the repository name, then `-`, then 8 hex characters of a hash of `host/owner/repo`. The server removes the scheme, the user name and password, the port and the `.git` suffix before it hashes. The same remote written as `git@host:owner/repo` or `https://host/owner/repo` gives one identity. If the repository has no remote, the hash covers the path of the git common directory.
-4. If the directory is not a git repository, or `git` is missing or fails: the base name of `$CLAUDE_PROJECT_DIR`, then of `$PWD`, then of the working directory.
-5. `default`.
+2. The git repository, if `git` works in the project directory. The server looks at the indexes of your tenant in this order:
+   1. The identity index. If it exists, the server uses it.
+   2. The legacy index, if it holds at least one document. The legacy name is the slug of the directory name of the main git worktree. Memories that release 0.2.37 and earlier stored from the main checkout stay in use.
+   3. Otherwise the server creates the identity index.
+3. If `git` is missing, or the directory is not in a git repository: the base name of `$CLAUDE_PROJECT_DIR`, then of `$PWD`, then of the working directory.
+4. `default`.
+
+An empty legacy index never wins. A start that stored nothing creates an empty index, and it must not hide the identity index.
+
+The identity is the repository name, then `-`, then 8 hex characters of a hash. If the repository has a remote `origin`, the hash covers `host/owner/repo`. The server removes the scheme, the user name and password, the port and the `.git` suffix before it hashes. The same remote written as `git@host:owner/repo` or `https://host/owner/repo` gives one identity. If the repository has no remote, the hash covers the path of the git common directory.
 
 A git worktree and every subdirectory give the same name as the main checkout. For a bare repository, the name is the directory name without `.git`. Two clones of one repository with the same remote share one memory. Two clones without a remote have separate memories.
+
+If `git` fails in any other way, the server does not guess. A failure is a timeout, an unreadable remote or a git error. The server then creates no index, and `memory_*` calls return an error that names the git command. The server resolves the index again on the next call. Set `GRAPHANN_INDEX` to choose the index by name. All git commands share a limit of 5 seconds.
+
+Release 0.2.37 named the index after the base name of the project directory. In a linked worktree or a subdirectory, that name differs from the main directory name. If an index with that name holds documents and is not the chosen index, the server logs one line. The line names the index, its document count and `GRAPHANN_INDEX=<name>`. Set that value to use the old memories. The server never switches to that index by itself, because unrelated repositories can share a name such as `main`.
 
 The startup log line `bootstrap ok: tenant=... index=... resolution=...` shows how the server selected the index. The word is `env`, `legacy`, `git-remote`, `git-local` or `directory`. The log never shows the remote URL.
 
@@ -182,7 +192,7 @@ Set `GRAPHANN_INDEX` to the same value for each project:
 
 ### Separate memory per project
 
-Do nothing. The default index follows the git repository, so each repository has its own memory and all its worktrees share it. One limit remains: two projects with the same directory name that already share an index from release 0.2.37 or earlier keep that index. Set `GRAPHANN_INDEX` in one of them to separate them.
+Do nothing. The default index follows the git repository, so each repository has its own memory and all its worktrees share it. One limit remains. If the main directory name of a repository equals the name of an index that your tenant holds and that has documents, the server uses that index. Two unrelated projects with the same directory name can then share memories. Set `GRAPHANN_INDEX` in one of them to separate them.
 
 ## Tools
 

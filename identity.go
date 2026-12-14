@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -15,8 +16,11 @@ import (
 
 const (
 	gitBinary = "git"
-	// gitTimeout bounds each git call so a hung git cannot block startup.
-	gitTimeout = 2 * time.Second
+	// gitBudget is one shared time limit for all git calls of a start. The first
+	// call of the macOS /usr/bin/git shim can take seconds.
+	gitBudget = 5 * time.Second
+	// notRepoText is what git prints, in the C locale, outside a repository.
+	notRepoText = "not a git repository"
 	// identityHashLen is the number of hex characters of the identity hash in a slug.
 	identityHashLen = 8
 	// identityNameMax keeps the slug short enough that the tenant-qualified
@@ -36,7 +40,13 @@ const (
 	resDirectory = "directory"
 )
 
-var errNoWorktree = errors.New("git lists no worktree")
+var (
+	errNoWorktree = errors.New("git lists no worktree")
+	// errNotRepo reports that the directory is outside any git repository.
+	errNotRepo = errors.New("not a git repository")
+	// errGitFailed reports a git failure other than a missing git or repository.
+	errGitFailed = errors.New("resolve project index")
+)
 
 // gitRunner runs one git command in dir and returns its standard output.
 type gitRunner interface {
@@ -49,22 +59,33 @@ type execGit struct{}
 // Output runs git with the caller's fixed arguments. Errors name only the git
 // subcommand: arguments and output can hold a remote URL with credentials.
 func (execGit) Output(ctx context.Context, dir string, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, gitTimeout)
-	defer cancel()
 	cmd := exec.CommandContext(ctx, gitBinary, args...) // #nosec G204 -- binary and arguments are package constants; no user text reaches git
 	cmd.Dir = dir
+	// The C locale makes the "not a git repository" text match on any system.
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", fmt.Errorf("git %s: %w", args[0], ctxErr)
+		}
+		if strings.Contains(stderr.String(), notRepoText) {
+			return "", fmt.Errorf("git %s: %w", args[0], errNotRepo)
+		}
 		return "", fmt.Errorf("git %s: %w", args[0], err)
 	}
 	return string(out), nil
 }
 
 // projectIndex names the index of a project and how the name was derived.
-// Legacy is the pre-identity name; it is empty when it equals Slug.
+// Legacy is the name of the main worktree directory and OldDir the name of the
+// project directory itself, as release 0.2.37 used it. Both are empty when git
+// is not in use.
 type projectIndex struct {
 	Slug       string
 	Legacy     string
+	OldDir     string
 	Resolution string
 }
 
@@ -90,41 +111,63 @@ func projectDir() string {
 	return ""
 }
 
-// resolveProject names the project index without any network call.
-// Git failures fall back to the directory base name; they never fail startup.
-func resolveProject(ctx context.Context, git gitRunner) projectIndex {
+// resolveProject names the project index without any network call. A missing
+// git or a directory outside a repository gives the directory name; any other
+// git failure is an error, so a failed call cannot move the project.
+func resolveProject(ctx context.Context, git gitRunner) (projectIndex, error) {
 	if strings.TrimSpace(os.Getenv("GRAPHANN_INDEX")) != "" {
-		return projectIndex{Slug: resolveIndex(), Resolution: resEnv}
+		return projectIndex{Slug: resolveIndex(), Resolution: resEnv}, nil
 	}
 	dir := projectDir()
 	if dir == "" {
-		return projectIndex{Slug: resolveIndex(), Resolution: resDirectory}
+		return projectIndex{Slug: resolveIndex(), Resolution: resDirectory}, nil
 	}
 	return resolveProjectIndex(ctx, git, dir)
 }
 
 // resolveProjectIndex derives the candidate names for the project in dir.
-func resolveProjectIndex(ctx context.Context, git gitRunner, dir string) projectIndex {
+func resolveProjectIndex(ctx context.Context, git gitRunner, dir string) (projectIndex, error) {
 	lay, err := inspectGit(ctx, git, dir)
-	if err != nil {
-		return projectIndex{Slug: slugify(filepath.Base(dir)), Resolution: resDirectory}
+	switch {
+	case errors.Is(err, errNotRepo):
+		return projectIndex{Slug: slugify(filepath.Base(dir)), Resolution: resDirectory}, nil
+	case err != nil:
+		return projectIndex{}, err
 	}
-	legacy := slugify(lay.name)
+	p := projectIndex{Legacy: slugify(lay.name), OldDir: slugify(filepath.Base(dir)), Resolution: resGitLocal}
 	if lay.remote != "" {
-		return projectIndex{Slug: identitySlug(lay.repo, lay.remote), Legacy: legacy, Resolution: resGitRemote}
+		p.Slug, p.Resolution = identitySlug(lay.repo, lay.remote), resGitRemote
+		return p, nil
 	}
-	return projectIndex{Slug: identitySlug(lay.name, lay.commonDir), Legacy: legacy, Resolution: resGitLocal}
+	p.Slug = identitySlug(lay.name, lay.commonDir)
+	return p, nil
+}
+
+// gitFailure names the failed subcommand and nothing else: the cause can
+// carry a remote URL or git's stderr.
+func gitFailure(sub string, err error) error {
+	reason := "failed"
+	if errors.Is(err, context.DeadlineExceeded) {
+		reason = "timed out"
+	}
+	return fmt.Errorf("%w: git %s %s; set GRAPHANN_INDEX to choose the index by name", errGitFailed, sub, reason)
 }
 
 // inspectGit reads the main worktree, common directory and origin of dir.
+// It returns errNotRepo when git is missing or dir is outside a repository.
 func inspectGit(ctx context.Context, git gitRunner, dir string) (gitLayout, error) {
+	ctx, cancel := context.WithTimeout(ctx, gitBudget)
+	defer cancel()
 	common, err := git.Output(ctx, dir, "rev-parse", "--git-common-dir")
+	if errors.Is(err, errNotRepo) || errors.Is(err, exec.ErrNotFound) {
+		return gitLayout{}, errNotRepo
+	}
 	if err != nil {
-		return gitLayout{}, err
+		return gitLayout{}, gitFailure("rev-parse", err)
 	}
 	commonDir := strings.TrimSpace(common)
 	if commonDir == "" {
-		return gitLayout{}, errNoWorktree
+		return gitLayout{}, gitFailure("rev-parse", errNoWorktree)
 	}
 	if !filepath.IsAbs(commonDir) {
 		commonDir = filepath.Join(dir, commonDir)
@@ -136,11 +179,11 @@ func inspectGit(ctx context.Context, git gitRunner, dir string) (gitLayout, erro
 
 	list, err := git.Output(ctx, dir, "worktree", "list", "--porcelain")
 	if err != nil {
-		return gitLayout{}, err
+		return gitLayout{}, gitFailure("worktree", err)
 	}
 	mainDir, bare := mainWorktree(list)
 	if mainDir == "" {
-		return gitLayout{}, errNoWorktree
+		return gitLayout{}, gitFailure("worktree", errNoWorktree)
 	}
 	name := filepath.Base(mainDir)
 	if bare {
@@ -150,11 +193,13 @@ func inspectGit(ctx context.Context, git gitRunner, dir string) (gitLayout, erro
 		}
 	}
 
-	lay := gitLayout{name: name, commonDir: commonDir}
-	// An unreadable remote only means "no remote": the local identity still works.
-	if url, uerr := git.Output(ctx, dir, "config", "--get", "--default", "", "remote.origin.url"); uerr == nil {
-		lay.remote, lay.repo = normaliseRemote(url)
+	// A failed read must not look like "no remote": that would pick another index.
+	url, err := git.Output(ctx, dir, "config", "--get", "--default", "", "remote.origin.url")
+	if err != nil {
+		return gitLayout{}, gitFailure("config", err)
 	}
+	lay := gitLayout{name: name, commonDir: commonDir}
+	lay.remote, lay.repo = normaliseRemote(url)
 	return lay, nil
 }
 

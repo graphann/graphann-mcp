@@ -12,11 +12,12 @@ import (
 // overlap with the query; fixed scores can be injected through scores.
 type fakeAPI struct {
 	tenants   map[string]bool
-	indexes   map[string]string // index id -> owning tenant
-	docs      []*fakeDoc
+	indexes   map[string]string  // index id -> owning tenant
 	scores    map[string]float32 // chunk text -> forced score
-	failTimes int                // GetTenant failures before success
+	numDocs   map[string]int     // index id -> documents the index reports
+	docs      []*fakeDoc
 	searches  []graphann.SearchRequest
+	failTimes int // GetTenant failures before success
 	// novelEmpty answers a novel_only walk with nothing, as the server does when every
 	// memory is a direct neighbour of the source.
 	novelEmpty bool
@@ -29,7 +30,7 @@ type fakeDoc struct {
 }
 
 func newFake() *fakeAPI {
-	return &fakeAPI{tenants: map[string]bool{}, indexes: map[string]string{}, scores: map[string]float32{}}
+	return &fakeAPI{tenants: map[string]bool{}, indexes: map[string]string{}, numDocs: map[string]int{}, scores: map[string]float32{}}
 }
 
 func (f *fakeAPI) GetTenant(_ context.Context, id string) (*graphann.Tenant, error) {
@@ -51,9 +52,20 @@ func (f *fakeAPI) CreateTenant(_ context.Context, r graphann.CreateTenantRequest
 
 func (f *fakeAPI) GetIndex(_ context.Context, tenantID, indexID string) (*graphann.Index, error) {
 	if owner, ok := f.indexes[indexID]; ok && owner == tenantID {
-		return &graphann.Index{ID: indexID}, nil
+		return &graphann.Index{ID: indexID, NumDocs: f.numDocs[indexID]}, nil
 	}
 	return nil, graphann.ErrNotFound
+}
+
+func (f *fakeAPI) ListIndexes(_ context.Context, tenantID string) (*graphann.ListIndexesResponse, error) {
+	out := &graphann.ListIndexesResponse{}
+	for id, owner := range f.indexes {
+		if owner == tenantID {
+			out.Indexes = append(out.Indexes, graphann.Index{ID: id, NumDocs: f.numDocs[id]})
+		}
+	}
+	out.Total = len(out.Indexes)
+	return out, nil
 }
 
 func (f *fakeAPI) CreateIndex(_ context.Context, tenantID string, r graphann.CreateIndexRequest) (*graphann.Index, error) {

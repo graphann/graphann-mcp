@@ -65,12 +65,14 @@ func main() {
 	}
 
 	ctx := context.Background()
-	proj := resolveProject(ctx, execGit{})
-	flag.Visit(func(f *flag.Flag) {
-		if f.Name == "index" {
-			proj = projectIndex{Slug: *index, Resolution: resEnv}
+	explicit := false
+	flag.Visit(func(f *flag.Flag) { explicit = explicit || f.Name == "index" })
+	resolve := func(ctx context.Context) (projectIndex, error) {
+		if explicit {
+			return projectIndex{Slug: *index, Resolution: resEnv}, nil
 		}
-	})
+		return resolveProject(ctx, execGit{})
+	}
 
 	log.Printf("start: url=%s tenant=%s", *url, *tenant)
 
@@ -91,13 +93,13 @@ func main() {
 	}
 	defer func() { _ = sdk.Close() }()
 
-	mem := NewProjectMemory(sdk, *tenant, proj)
+	mem := NewResolvingMemory(sdk, *tenant, resolve)
 
 	// Best-effort eager bootstrap so we surface connectivity / auth issues at
 	// startup rather than on the first tool call. Failures are logged but do
 	// not abort — tool handlers will retry and return a readable error.
 	if err := mem.Ensure(ctx); err != nil {
-		log.Printf("warning: initial bootstrap failed (will retry on first tool call): index=%s resolution=%s: %v", proj.Slug, proj.Resolution, err)
+		log.Printf("warning: initial bootstrap failed (will retry on first tool call): %v", err)
 	} else {
 		log.Printf("bootstrap ok: %s", mem.bootstrapLine())
 	}
