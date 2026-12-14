@@ -122,6 +122,49 @@ func (c recallConfig) validate() error {
 	return nil
 }
 
+const (
+	// bootstrapTimeout bounds the bootstrap that runs beside the server at start. The client retry
+	// budget is about 16 seconds, so a bootstrap that is not done in this time has failed.
+	bootstrapTimeout = 30 * time.Second
+	// shutdownWait is how long serve waits for the bootstrap goroutine after the server ended. The
+	// bootstrap context is cancelled first, so the wait is short.
+	shutdownWait = 5 * time.Second
+)
+
+// bootstrapAtStart is the eager bootstrap. It surfaces connectivity and auth problems in the log at
+// start rather than at the first tool call. A failure is not an error here: the next tool call
+// tries again, and a reserved index name fails every call with the same message.
+func bootstrapAtStart(ctx context.Context, mem *Memory) {
+	switch err := mem.Ensure(ctx); {
+	case errors.Is(err, errReservedIndex):
+		log.Printf("error: %v: the server answers, and every tool call returns this error until you change the index", err)
+	case err != nil:
+		log.Printf("warning: initial bootstrap failed (will retry on first tool call): %v", err)
+	default:
+		log.Printf("bootstrap ok: %s", mem.bootstrapLine())
+	}
+}
+
+// serve runs the server on t at once and bootstraps in the background, so the agent gets the answer
+// to initialize without waiting for GraphANN. A tool call that arrives during the bootstrap waits
+// on the lock of Ensure. When the server ends, serve cancels the bootstrap and waits for it.
+func serve(ctx context.Context, server *mcp.Server, t mcp.Transport, mem *Memory, timeout time.Duration) error {
+	bctx, cancel := context.WithTimeout(ctx, timeout)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		bootstrapAtStart(bctx, mem)
+	}()
+	err := server.Run(ctx, t)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(shutdownWait):
+		log.Printf("warning: the bootstrap did not stop within %s", shutdownWait)
+	}
+	return err
+}
+
 // checkIndexName refuses an explicit index name in the reserved shared name. A name that slugify
 // made cannot fall in it, so only the -index flag can.
 func checkIndexName(slug string) error {
@@ -215,20 +258,9 @@ func main() {
 
 	mem := NewResolvingMemory(sdk, *tenant, resolve).WithMetadataMode(storeFrom())
 
-	// Best-effort eager bootstrap so we surface connectivity / auth issues at
-	// startup rather than on the first tool call. Failures are logged but do
-	// not abort — tool handlers will retry and return a readable error.
-	if err := mem.Ensure(ctx); errors.Is(err, errReservedIndex) {
-		log.Fatalf("start refused: %v", err)
-	} else if err != nil {
-		log.Printf("warning: initial bootstrap failed (will retry on first tool call): %v", err)
-	} else {
-		log.Printf("bootstrap ok: %s", mem.bootstrapLine())
-	}
-
 	server := newServer(mem, randomNonce, rc)
 
-	if err := server.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
+	if err := serve(ctx, server, &mcp.StdioTransport{}, mem, bootstrapTimeout); err != nil {
 		log.Fatalf("server exited: %v", err)
 	}
 }

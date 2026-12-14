@@ -78,6 +78,9 @@ func newFake() *fakeAPI {
 }
 
 func (f *fakeAPI) GetTenant(_ context.Context, id string) (*graphann.Tenant, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.tally("GetTenant")
 	if f.failTimes > 0 {
 		f.failTimes--
 		return nil, graphann.ErrNetwork
@@ -311,4 +314,81 @@ func overlap(q, c string) float32 {
 		}
 	}
 	return float32(hit) / float32(len(cw))
+}
+
+// gatedAPI blocks every call until the gate is closed, or until the context of the call ends. It
+// models a GraphANN that does not answer.
+type gatedAPI struct {
+	*fakeAPI
+	gate chan struct{}
+}
+
+func newGated() *gatedAPI { return &gatedAPI{fakeAPI: newFake(), gate: make(chan struct{})} }
+
+// release lets every blocked and later call through.
+func (g *gatedAPI) release() { close(g.gate) }
+
+func (g *gatedAPI) wait(ctx context.Context) error {
+	select {
+	case <-g.gate:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (g *gatedAPI) GetTenant(ctx context.Context, id string) (*graphann.Tenant, error) {
+	if err := g.wait(ctx); err != nil {
+		return nil, err
+	}
+	return g.fakeAPI.GetTenant(ctx, id)
+}
+
+func (g *gatedAPI) CreateTenant(ctx context.Context, r graphann.CreateTenantRequest) (*graphann.Tenant, error) {
+	if err := g.wait(ctx); err != nil {
+		return nil, err
+	}
+	return g.fakeAPI.CreateTenant(ctx, r)
+}
+
+func (g *gatedAPI) GetIndex(ctx context.Context, t, i string) (*graphann.Index, error) {
+	if err := g.wait(ctx); err != nil {
+		return nil, err
+	}
+	return g.fakeAPI.GetIndex(ctx, t, i)
+}
+
+func (g *gatedAPI) ListIndexes(ctx context.Context, t string) (*graphann.ListIndexesResponse, error) {
+	if err := g.wait(ctx); err != nil {
+		return nil, err
+	}
+	return g.fakeAPI.ListIndexes(ctx, t)
+}
+
+func (g *gatedAPI) CreateIndex(ctx context.Context, t string, r graphann.CreateIndexRequest) (*graphann.Index, error) {
+	if err := g.wait(ctx); err != nil {
+		return nil, err
+	}
+	return g.fakeAPI.CreateIndex(ctx, t, r)
+}
+
+func (g *gatedAPI) Search(ctx context.Context, t, i string, r graphann.SearchRequest) (*graphann.SearchResponse, error) {
+	if err := g.wait(ctx); err != nil {
+		return nil, err
+	}
+	return g.fakeAPI.Search(ctx, t, i, r)
+}
+
+func (g *gatedAPI) GetLiveStats(ctx context.Context, t, i string) (*graphann.LiveStatsResponse, error) {
+	if err := g.wait(ctx); err != nil {
+		return nil, err
+	}
+	return g.fakeAPI.GetLiveStats(ctx, t, i)
+}
+
+// callCount returns how many times a method ran.
+func (f *fakeAPI) callCount(method string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[method]
 }
