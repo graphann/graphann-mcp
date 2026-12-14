@@ -12,8 +12,8 @@ import (
 type racingAPI struct {
 	*fakeAPI
 	other   func()
-	raced   bool
 	plainID string
+	raced   bool
 }
 
 func (r *racingAPI) CreateIndex(ctx context.Context, tenantID string, req graphann.CreateIndexRequest) (*graphann.Index, error) {
