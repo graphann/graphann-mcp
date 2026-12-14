@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -263,6 +264,8 @@ type StoreResult struct {
 	ExternalID string
 	Neighbours []Hit
 	Chunks     int
+	// Unlikely is set when the replaced memory did not score high against the new text.
+	Unlikely bool
 }
 
 // storeFormat is how a process writes memories in metadata mode, once it has checked the server.
@@ -303,7 +306,7 @@ func (m *Memory) Store(ctx context.Context, args StoreArgs) (StoreResult, error)
 		if err := m.retire(ctx, *old, dup.ChunkID); err != nil {
 			return StoreResult{}, retireError(old.hit.DocID, fmt.Sprintf("memory #%d already holds the new text", dup.DocID), err)
 		}
-		return StoreResult{Duplicate: dup, Retired: &old.hit}, nil
+		return StoreResult{Duplicate: dup, Retired: &old.hit, Unlikely: !isNear(near, old.hit.DocID)}, nil
 	}
 	res, err := m.write(ctx, args, text)
 	if err != nil {
@@ -313,7 +316,7 @@ func (m *Memory) Store(ctx context.Context, args StoreArgs) (StoreResult, error)
 		if err := m.retire(ctx, *old, res.ExternalID); err != nil {
 			return StoreResult{}, retireError(old.hit.DocID, "the new memory is stored ("+res.ChunkID+")", err)
 		}
-		res.Retired = &old.hit
+		res.Retired, res.Unlikely = &old.hit, !isNear(near, old.hit.DocID)
 		return res, nil
 	}
 	res.Neighbours = m.fullNeighbours(ctx, near)
@@ -520,10 +523,11 @@ func (m *Memory) probe(ctx context.Context, text string) (dup *Hit, near []Hit) 
 		if h.Score < dedupThreshold {
 			continue
 		}
-		if sameStatement(text, h.body()) {
-			return &h, nil
+		if dup == nil && sameStatement(text, h.body()) {
+			dup = &h
+			continue
 		}
-		if h.HasDoc && seen[h.DocID] {
+		if sameStatement(text, h.body()) || (h.HasDoc && seen[h.DocID]) {
 			continue
 		}
 		seen[h.DocID] = true
@@ -531,7 +535,13 @@ func (m *Memory) probe(ctx context.Context, text string) (dup *Hit, near []Hit) 
 			near = append(near, h)
 		}
 	}
-	return nil, near
+	return dup, near
+}
+
+// isNear reports whether the memory with document id id is among the neighbours of the new text. A
+// memory that the probe did not return, or that has no document id, is not.
+func isNear(near []Hit, id int) bool {
+	return slices.ContainsFunc(near, func(h Hit) bool { return h.HasDoc && h.DocID == id })
 }
 
 // fullNeighbours replaces the matching chunk of each neighbour with its whole text. A failed read

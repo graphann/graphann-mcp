@@ -27,7 +27,7 @@ const (
 // github.com/google/jsonschema-go.
 type StoreArgs struct {
 	// Replaces is a pointer so that document id 0 is not the same as an omitted argument.
-	Replaces *int     `json:"replaces,omitempty" jsonschema:"optional document id (the #N shown by memory_search, memory_recall and memory_list_recent) of an outdated memory that this one replaces, because the fact changed. The old memory stays in the index with a replaced marker, and memory_recall stops returning it. Leave it out when nothing is replaced."`
+	Replaces *int     `json:"replaces,omitempty" jsonschema:"optional document id (the #N shown by memory_search, memory_recall and memory_list_recent) of an outdated memory that this one replaces, because the fact changed. The old memory stays in the index with a replaced marker, and memory_recall stops returning it. Leave it out unless the new memory replaces an existing one; 0 is a valid id."`
 	Text     string   `json:"text" jsonschema:"the fact, preference, decision, or note to remember. Keep it self-contained — future recall will retrieve this verbatim."`
 	Kind     string   `json:"kind,omitempty" jsonschema:"optional category such as fact, preference, decision, event, todo, or reference. Stored with the memory."`
 	Source   string   `json:"source,omitempty" jsonschema:"optional source hint: file path, URL, or a short conversational marker."`

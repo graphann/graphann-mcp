@@ -32,6 +32,11 @@ const (
 	// the old memory a new document id.
 	retiredFmt = "Memory #%d is marked as replaced by %s, and recall leaves it out. " +
 		"The server gave it a new document id when it rewrote it: find it with " + searchToolName + "."
+	// replacedMemoryLead is the lead line of the block that shows the memory a store replaced.
+	replacedMemoryLead = "Replaced memory:"
+	// unlikelyReplaceNote warns when the replaced memory is not a near neighbour of the new text.
+	unlikelyReplaceNote = "Warning: the replaced memory does not score high against the new text. " +
+		"If this was a mistake, call memory_store with the text of the replaced memory to make it active again."
 	// neighbourNote tells the agent what a near neighbour is and what to do with it.
 	neighbourNote = "A high score means the same topic, not the same claim. If the new memory replaces one of these, " +
 		"call memory_store again with the same text and replaces set to its id."
@@ -281,17 +286,26 @@ func replacedLead(r *replacedMark) string {
 	return fmt.Sprintf("This memory was replaced on %s by a newer one. Recall leaves it out.", r.At.UTC().Format(dateLayout))
 }
 
+// retiredReply adds the warning of an unlikely replace, and the retired memory in a data block, so
+// the agent sees what it replaced.
+func (f *formatter) retiredReply(lead string, res StoreResult) (string, error) {
+	if res.Unlikely {
+		lead += "\n" + unlikelyReplaceNote
+	}
+	return f.withBlock(lead+"\n"+replacedMemoryLead, entry(*res.Retired, noCut)+"\n")
+}
+
 // stored renders the reply of memory_store.
 func (f *formatter) stored(res StoreResult, index string) (string, error) {
 	switch {
 	case res.Duplicate != nil && res.Retired != nil:
 		lead := fmt.Sprintf("Memory %s already holds this text, so nothing new was stored. "+retiredFmt,
 			hitLabel(*res.Duplicate), res.Retired.DocID, "#"+strconv.Itoa(res.Duplicate.DocID))
-		return f.withBlock(lead, entry(*res.Duplicate, forgetSnippetLen)+"\n")
+		return f.retiredReply(lead, res)
 	case res.Duplicate != nil:
 		return f.duplicate(*res.Duplicate)
 	case res.Retired != nil:
-		return fmt.Sprintf("Stored memory %s in index %s. "+retiredFmt, res.ChunkID, index, res.Retired.DocID, "the new memory"), nil
+		return f.retiredReply(fmt.Sprintf("Stored memory %s in index %s. "+retiredFmt, res.ChunkID, index, res.Retired.DocID, "the new memory"), res)
 	case len(res.Neighbours) > 0:
 		var b strings.Builder
 		for i, h := range res.Neighbours {

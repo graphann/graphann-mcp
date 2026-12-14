@@ -145,7 +145,8 @@ func TestStoreDescribesReplaces(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, ok := in.Properties["replaces"]
-	if !ok || !strings.Contains(fmt.Sprint(r.Type), "integer") || !strings.Contains(r.Description, "document id") || !strings.Contains(r.Description, "changed") {
+	if !ok || !strings.Contains(fmt.Sprint(r.Type), "integer") || !strings.Contains(r.Description, "document id") || !strings.Contains(r.Description, "changed") ||
+		!strings.Contains(r.Description, "Leave it out unless the new memory replaces an existing one; 0 is a valid id.") {
 		t.Errorf("replaces property = %+v", r)
 	}
 	if slices.Contains(in.Required, "replaces") {

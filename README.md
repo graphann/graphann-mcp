@@ -259,6 +259,8 @@ The server does the steps in this order:
 
 A reader never sees the old memory retired while the new one is missing. If step 5 fails, or the server did not keep the marker, the reply is an error that says the new memory is stored, the old one is still active, and names `memory_forget id=<id>`. The server never deletes the old memory on its own in that case.
 
+The reply of a replace shows the retired memory in a data block under the line `Replaced memory:`, so the agent sees what it retired. If that memory did not score high against the new text, the reply adds a warning. A real update can use different words, so the warning does not block the replace. To undo a replace, call `memory_store` with the text of the replaced memory: the duplicate check ignores replaced memories, so this stores an active memory again.
+
 A memory in the metadata format is rewritten in place under its own external id. A memory in the prefix format, with or without an external id, is written as a marked copy under a new `mem2_` id, and the original is deleted after the copy is checked. The text of the copy keeps its prefix. In both cases the server gives the old memory a new document id, and the reply says so. Find it again with `memory_search`.
 
 What "replaced" means for each tool:
@@ -273,7 +275,7 @@ What "replaced" means for each tool:
 
 The server reads the marker from the metadata of a search hit, and does not use a server-side filter. A document read by id returns no metadata. `memory_get`, `memory_list_recent` and `memory_forget` with an `id` therefore look it up with one request, but only for a memory with a `mem2_` id. A replaced memory always has one, so these tools find its marker. A legacy memory that was never replaced costs no extra request.
 
-The agent, not the server, decides what a new fact replaces. A high score means the same topic, not the same claim, so the server cannot tell a duplicate from a contradiction.
+The agent, not the server, decides what a new fact replaces. A known limit: on a server that does not keep metadata, a failed replace of a memory in the prefix format can leave a second copy of the old text, because the marked copy is written before the original is deleted. A high score means the same topic, not the same claim, so the server cannot tell a duplicate from a contradiction.
 
 #### Near neighbours
 
