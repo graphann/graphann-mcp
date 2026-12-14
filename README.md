@@ -145,6 +145,14 @@ Log lines go to stderr. Stdout carries only the MCP protocol, so do not redirect
 
 The client retries a failed request up to 8 times, with exponential backoff that grows from 100 ms to a maximum of 5 seconds. This absorbs the short `index_not_ready` window that follows the creation of a new index. The first `memory_store` in a brand-new project can take about 10 to 15 seconds for this reason. Later calls are fast.
 
+### Start without a reachable GraphANN
+
+The server answers `initialize` at once. It bootstraps the tenant and the index in the background, with a limit of 30 seconds, and logs the result: `bootstrap ok: ...` or `warning: initial bootstrap failed (will retry on first tool call): ...`. A tool call that arrives during the bootstrap waits for it. A failed bootstrap is not kept, so the next tool call tries again. When GraphANN is not reachable, the first tool call returns a readable error after the client retries (see above). When the client closes stdin, the server cancels the bootstrap and ends.
+
+Before this change, the server bootstrapped before it answered. With `GRAPHANN_URL=http://127.0.0.1:9`, which refuses the connection, `initialize` took a median of 12.5 s and at most 13.4 s over 5 starts. Now it takes a median of 0.007 s and at most 0.154 s (the first start, with a cold binary). A client with a short start timeout no longer marks the server as failed.
+
+These errors still stop the start, because they need no network: an invalid flag or environment value, and an explicit `-index` in the name that is reserved for the shared memory. An index name that the git identity gives and that falls in the reserved name is found by the bootstrap. The server then answers, logs the error, and returns the same error for every tool call.
+
 ## How tenant and index are chosen
 
 Names are converted to a safe identifier ("slug"). The slug is lower case, uses only letters and digits, joins words with `-`, and has at most 64 characters. An empty name becomes `default`.
