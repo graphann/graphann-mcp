@@ -693,8 +693,8 @@ func TestEvalSet(t *testing.T) {
 		t.Skip("set GRAPHANN_EVALSET=1 to run the live evaluation set")
 	}
 	part := envOr(evalSetPartEnv, partDev)
-	if part != partDev && part != partHoldout && part != partAll {
-		t.Fatalf("%s=%q: want dev, holdout or all", evalSetPartEnv, part)
+	if part != partDev && part != partHoldout2 {
+		t.Fatalf("%s=%q: want %s or %s (the first holdout part is used up)", evalSetPartEnv, part, partDev, partHoldout2)
 	}
 	qs := queriesForPart(part)
 	ctx, cancel := context.WithTimeout(context.Background(), evalSetTimeout)

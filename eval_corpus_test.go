@@ -17,6 +17,8 @@ const (
 
 	partDev     = "dev"
 	partHoldout = "holdout"
+	// partHoldout2 replaces the first holdout part, which round 1 of GRAPH-417 used up.
+	partHoldout2 = "holdout2"
 
 	classParaphrase    = "paraphrase"
 	classSuperseded    = "superseded"
@@ -221,6 +223,41 @@ var evalSetQueries = withIDs([]setQuery{
 	multiQ(partHoldout, projectPay, "how do we ship a release and undo it", "pay-deploy", "pay-rollback"),
 	multiQ(partHoldout, projectApp, "how is the visual theme defined in code", "app-style", "app-font"),
 	multiQ(partHoldout, projectApp, "what happens to a plant photo between the shutter and the server", "app-camera", "app-exif"),
+
+	// Second holdout part (GRAPH-417, round 2). It has no tuning use before the final run.
+	paraQ(partHoldout2, projectPay, "why do we avoid fractional numbers for monetary values in storage", "pay-money"),
+	paraQ(partHoldout2, projectPay, "when a call fails, how should the error be handled before it goes to the caller", "pay-errwrap"),
+	paraQ(partHoldout2, projectPay, "intermittent red build for the settlement batch tests, what is the cause and the remedy", "pay-flaky"),
+	paraQ(partHoldout2, projectPay, "how does the payment screening pipeline decide to block a purchase", "pay-fraud"),
+	paraQ(partHoldout2, projectPay, "how do I run the database locally without clashing with the install on my machine", "pay-env"),
+	paraQ(partHoldout2, projectPay, "which monies can customers pay in at launch", "pay-currency"),
+	paraQ(partHoldout2, projectPay, "how long until a new merchant gets production credentials", "pay-onboard"),
+	paraQ(partHoldout2, projectApp, "can one screen import another screen directly", "app-nav"),
+	paraQ(partHoldout2, projectApp, "is it allowed to use the any type in the TypeScript code", "app-ts"),
+	paraQ(partHoldout2, projectApp, "what pull request size and merge style does the user like", "app-pr"),
+	paraQ(partHoldout2, projectApp, "why was the plant list laggy and what made it smooth again", "app-perf"),
+	paraQ(partHoldout2, projectApp, "what time of day does the garden alert go off unless the user changes it", "app-watering"),
+	paraQ(partHoldout2, projectApp, "what rules make the app usable with a screen reader", "app-a11y"),
+	multiQ(partHoldout2, projectPay, "which pull request checks must pass for the Go backend", "pay-ci-lint", "pay-ci-race"),
+	multiQ(partHoldout2, projectPay, "steps from tagging a version to reverting a bad one", "pay-deploy", "pay-rollback"),
+	multiQ(partHoldout2, projectPay, "what is known about the time zone of the nightly bank run", "pay-settle-utc", "pay-settle-berlin"),
+	multiQ(partHoldout2, projectPay, "how many days do we keep records of card activity", "pay-retention-new", "pay-retention-old"),
+	multiQ(partHoldout2, projectApp, "where do colours and typefaces come from in the UI code", "app-style", "app-font"),
+	multiQ(partHoldout2, projectApp, "how are pictures taken, stored and sent upstream, and what is removed from them", "app-camera", "app-exif"),
+	noAnswerQ(partHoldout2, projectPay, subNoAnswerDomain, "what is the maximum number of webhook retries before we give up"),
+	noAnswerQ(partHoldout2, projectPay, subNoAnswerDomain, "which bank holds the settlement account"),
+	noAnswerQ(partHoldout2, projectApp, subNoAnswerDomain, "how many plants can a free user add"),
+	noAnswerQ(partHoldout2, projectApp, subNoAnswerDomain, "which minimum Node version does the build need"),
+	noAnswerQ(partHoldout2, projectPay, subNoAnswerShort, "chargebacks"),
+	noAnswerQ(partHoldout2, projectApp, subNoAnswerShort, "splash screen"),
+	noAnswerQ(partHoldout2, projectPay, subNoAnswerShort, "pagination"),
+	noAnswerQ(partHoldout2, projectPay, subNoAnswerUnrelat, "how to change a bicycle tyre"),
+	noAnswerQ(partHoldout2, projectApp, subNoAnswerUnrelat, "population of Iceland"),
+	noAnswerQ(partHoldout2, projectPay, subNoAnswerUnrelat, "origin of the word salary"),
+	crossQ(partHoldout2, projectApp, "what model score blocks a payment outright", "pay-fraud"),
+	crossQ(partHoldout2, projectPay, "how large may a change set be before it is merged", "app-pr"),
+	crossQ(partHoldout2, projectPay, "is any allowed under the strict compiler settings", "app-ts"),
+	crossQ(partHoldout2, projectApp, "how are amounts of money represented in the database", "pay-money"),
 })
 
 const (
@@ -230,7 +267,7 @@ const (
 	longMemoryMax          = 900
 )
 
-// minPerPart is the minimum number of queries of a class in each part.
+// minPerPart is the minimum number of queries of a class in dev and the first holdout part.
 var minPerPart = map[string]int{
 	classParaphrase:   9,
 	classSuperseded:   3,
@@ -239,6 +276,21 @@ var minPerPart = map[string]int{
 	classCrossProject: 4,
 	classMultiAnswer:  4,
 }
+
+// minPerHoldout2 is the same for the second holdout part, which has no superseded or
+// contradicted queries. It holds at least 12 unanswered and 18 answered queries.
+var minPerHoldout2 = map[string]int{
+	classParaphrase:   12,
+	classNoAnswer:     10,
+	classCrossProject: 4,
+	classMultiAnswer:  5,
+}
+
+// minHoldout2Unanswered and minHoldout2Answered are the size floors of the second holdout part.
+const (
+	minHoldout2Unanswered = 12
+	minHoldout2Answered   = 18
+)
 
 var dateRe = regexp.MustCompile(`\d{4}-\d{2}-\d{2}`)
 
@@ -316,7 +368,7 @@ func TestEvalSetCorpus_QueriesAreWellFormed(t *testing.T) {
 			if texts[strings.ToLower(strings.TrimSpace(q.text))] {
 				t.Errorf("query text %q equals a memory text", q.text)
 			}
-			if q.part != partDev && q.part != partHoldout {
+			if q.part != partDev && q.part != partHoldout && q.part != partHoldout2 {
 				t.Errorf("part %q", q.part)
 			}
 			if q.project != projectPay && q.project != projectApp {
@@ -387,30 +439,36 @@ func checkSuperseded(t *testing.T, q setQuery, idx map[string]setMemory) {
 }
 
 func TestEvalSetCorpus_PartsAndClasses(t *testing.T) {
-	count := map[string]map[string]int{partDev: {}, partHoldout: {}}
-	keyPart := map[string]string{}
+	count := map[string]map[string]int{partDev: {}, partHoldout: {}, partHoldout2: {}}
+	keyParts := map[string]map[string]bool{}
 	keyUses := map[string]int{}
 	for _, q := range evalSetQueries {
-		if count[q.part] == nil {
-			continue
-		}
 		count[q.part][q.class]++
 		keys := append([]string{q.older, q.source}, q.want...)
 		for _, k := range keys {
 			if k == "" {
 				continue
 			}
-			if p, ok := keyPart[k]; ok && p != q.part {
-				t.Errorf("memory %q is a target in both dev and holdout", k)
+			if keyParts[k] == nil {
+				keyParts[k] = map[string]bool{}
 			}
-			keyPart[k] = q.part
+			keyParts[k][q.part] = true
 			if q.class != classCrossProject {
 				keyUses[k+"|"+q.part]++
 			}
 		}
 	}
+	for k, parts := range keyParts {
+		if parts[partDev] && (parts[partHoldout] || parts[partHoldout2]) {
+			t.Errorf("memory %q is a target in dev and in a holdout part", k)
+		}
+	}
 	for part, perClass := range count {
-		for class, min := range minPerPart {
+		want := minPerPart
+		if part == partHoldout2 {
+			want = minPerHoldout2
+		}
+		for class, min := range want {
 			if perClass[class] < min {
 				t.Errorf("part %s has %d %s queries, want at least %d", part, perClass[class], class, min)
 			}
@@ -418,7 +476,39 @@ func TestEvalSetCorpus_PartsAndClasses(t *testing.T) {
 	}
 	for k, n := range keyUses {
 		if n > 1 {
-			t.Errorf("memory %q is the target of %d non-cross queries", k, n)
+			t.Errorf("memory %q is the target of %d non-cross queries in one part", k, n)
+		}
+	}
+}
+
+func TestEvalSetCorpus_Holdout2Size(t *testing.T) {
+	unanswered, answered := 0, 0
+	for _, q := range evalSetQueries {
+		if q.part != partHoldout2 {
+			continue
+		}
+		if len(q.want) == 0 {
+			unanswered++
+		} else {
+			answered++
+		}
+	}
+	if unanswered < minHoldout2Unanswered || answered < minHoldout2Answered {
+		t.Errorf("holdout2 has %d unanswered and %d answered queries, want at least %d and %d", unanswered, answered, minHoldout2Unanswered, minHoldout2Answered)
+	}
+}
+
+// The first holdout part is used up, so its wording must not return in holdout2.
+func TestEvalSetCorpus_Holdout2WordingIsNew(t *testing.T) {
+	old := map[string]bool{}
+	for _, q := range evalSetQueries {
+		if q.part != partHoldout2 {
+			old[strings.ToLower(q.text)] = true
+		}
+	}
+	for _, q := range evalSetQueries {
+		if q.part == partHoldout2 && old[strings.ToLower(q.text)] {
+			t.Errorf("holdout2 query %q repeats an older query", q.text)
 		}
 	}
 }
