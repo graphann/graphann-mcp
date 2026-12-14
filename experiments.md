@@ -245,3 +245,110 @@ No strict rule rejects "how long does a watering reminder snooze last". All cros
 - Same-domain questions without a stored answer stay unsolved: one of them scores 0.8433 on the dense score and passes every strict rule.
 - The numbers come from about 30 dev queries, so small differences are not reliable. The holdout part was not used.
 - A second run did not give identical numbers. The `top1` and `rerank_top1` values matched to four decimals. Small drifts appeared in `margin12`, `zscore` and the hybrid scores. The `zscore` threshold moved from 2.0242 to 2.0219. `hybrid_top1` gave AUC 0.7778 and a different best threshold. The order of the other signals and all `RULE` lines stayed the same.
+
+## Recall rejection (GRAPH-417, 2026-12-14)
+
+Protocol, fixed before the first trial:
+
+- Metric `junk`: share of the 12 unanswered dev queries for which recall returns at least one result. Lower is better. Target: 0.25 or less.
+- Guard `lost`: answered dev queries for which recall returns none of the expected memories that the baseline returned. It must stay 0.
+- Guard `dev_mrr`: MRR@5 over the answered dev queries. It must not fall below the baseline.
+- Guard `guard32_mrr`: MRR@5 of the `DEFAULT (tools)` row of `TestEvalRetrieval`. It must not fall below 0.980.
+- Budget per trial: one full dev pass of `TestEvalSet`. One sample per trial, because dense and rerank scores were identical in two runs (trial 01 and 02).
+- Journal: `experiments/graph-417.jsonl`, written with `journal.py`. The journal verdict decides keep or revert. The holdout part ran once, after the last decision.
+
+Every live command used `GRAPHANN_URL=http://127.0.0.1:38899`. The test runs used 12 live runs and 12 throwaway tenants. Each tenant was deleted and confirmed gone.
+
+### Trials
+
+| id | mutation | class | junk | lost | dev_mrr | guard32_mrr | verdict |
+|----|----------|-------|------|------|---------|-------------|---------|
+| 01 | baseline: dense floor 0.35, no rerank | baseline | 1.0000 | 0 | 0.7917 | 0.9800 | base |
+| 02 | control: no code change | control | 1.0000 | 0 | 0.7917 | 0.9800 | revert (gain 0) |
+| 03 | sensitivity: dense floor 0.90 | sensitivity | 0.0000 | 17 | 0.0000 | 0.1200 | revert (guards broke, as expected) |
+| 04 | A: dense floor 0.8040 | score-floor | 0.4167 | 3 | 0.6991 | 0.6400 | revert (three guards broke) |
+| 05 | A2: dense floor lowered to 0.75 | score-floor | 0.9167 | 0 | 0.7917 | 0.9800 | KEEP |
+| 06 | B: rerank request, drop rerank below -6.5901 | rerank-gate | 0.3333 | 2 | 0.7963 | 0.8400 | revert (lost and guard32 broke) |
+| 07 | B2: rerank floor lowered to -8.94 | rerank-gate | 0.7500 | 0 | 0.8009 | 0.9800 | KEEP |
+
+Trial C (order the results by rerank score) did not run. Only 12 live runs were allowed, and trial C needs two.
+The target of 0.25 was not reached. The best kept value is 0.75.
+
+How each value was measured:
+
+- Trials 01 to 04, 06: one dev pass each. Guard `guard32_mrr` of trial 04 and 06 came from a `TestEvalRetrieval` run with the trial code.
+- Trial 03: `guard32_mrr` is the row `collapse floor=0.90` of the baseline `TestEvalRetrieval` run. The options are the same as the trial.
+- Trial 05: `guard32_mrr` is the row `collapse floor=0.75` of the trial 04 run of `TestEvalRetrieval`. No separate run happened.
+- Trial 07: dev values come from the per-result scores of the `recall-ungated` configuration (dense floor 0.75, rerank requested, no rerank floor), through a script. `guard32_mrr` is the `DEFAULT (tools)` row of a run with the final code.
+- Trial 07 values were confirmed by the final run on the `all` part: dev `junk` 0.7500, `lost` 0, `dev_mrr` 0.8009.
+- The journal `verify` step (interleaved A/B of built artifacts) did not run. No live runs were left.
+
+Trial 04 broke `lost` because correct memories can score below 0.8040. Answered queries `q03` and `q01` have their best expected memory at dense 0.7937 and 0.7982.
+Trial 06 broke `lost` and `guard32_mrr` because correct memories can have low rerank scores. On the dev part, the best expected memory of `q03` has rerank -8.9321 and that of `q02` has -8.9151.
+On the 32-query set, `guard32_mrr` falls to 0.940 at floor -8.0 and to 0.840 at -7.0.
+
+### Final thresholds
+
+| constant | value | source |
+|----------|-------|--------|
+| `recallMinScore` | 0.75 | highest 0.05 step with `guard32_mrr` 0.980 (0.80 gives 0.720) |
+| `recallMinRerank` | -8.94 | highest 2-decimal value with dev `lost` 0 (-8.9321 is the lowest best expected score) |
+
+Overrides: the flags `-recall-min-score` and `-recall-min-rerank`, and the variables `GRAPHANN_RECALL_MIN_SCORE` and `GRAPHANN_RECALL_MIN_RERANK`. A flag wins over its variable.
+A result without a rerank score passes on the dense rule alone.
+
+### Weak-match band
+
+| constant | value | meaning |
+|----------|-------|---------|
+| `recallWeakDense` | 0.8433 | highest dense score among the 9 unanswered dev queries that pass the final rule (`q31`) |
+| `recallWeakRerank` | -0.3701 | highest rerank score among the same queries (`q33`) |
+
+A result is weak if its dense score is below the first value, or its rerank score is below the second.
+The band is wide. In the final run, 109 of 115 dev results and 101 of 104 holdout results carry `match:weak`.
+Thus the label separates few results. Only results with a dense score of 0.8433 or more and a rerank score of -0.3701 or more are strong.
+
+### Holdout (one run, final code)
+
+The run used `GRAPHANN_EVALSET_PART=all`, so it printed dev and holdout in one invocation. The holdout part was scored once.
+
+| part | config | junk | lost | MRR@5 | R@5 |
+|------|--------|------|------|-------|-----|
+| dev | `DEFAULT (tools)` | 1.000 | 0 | 0.792 | 0.926 |
+| dev | `RECALL (tools)` | 0.750 | 0 | 0.801 | 0.907 |
+| holdout | `DEFAULT (tools)` | 1.000 | 0 | 0.863 | 0.972 |
+| holdout | `RECALL (tools)` | 0.750 | 1 | 0.838 | 0.861 |
+
+On the holdout part, recall lost the expected memory of answered query `q16` (rerank -9.3512, below the floor of -8.94). Recall returned 9 of 12 unanswered holdout queries.
+The test `TestEvalSet` now fails on the dev part: junk 0.750 is above 0.25.
+
+### Time cost of the rerank request
+
+Median and maximum of one recall over the 30 dev queries, through the forwarder, in one live run. The run used the same code path as the tool.
+
+| path | median | maximum |
+|------|--------|---------|
+| recall with the rerank request | 83.1 ms | 101.0 ms |
+| recall without it (dense floor only) | 0.7 ms | 8.6 ms |
+| first pass, dense only (`default-tools`) | 18.4 ms | 33.8 ms |
+
+The server caches repeated queries. The first configuration of the run pays the query embedding, so the first row is the cost of a cold dense query.
+The second row is a warm repeat. The rerank request cost about 80 ms more than a warm dense query. The final run, with 60 queries, gave a median of 75.6 ms and a maximum of 129.9 ms with rerank.
+This cost was not optimised.
+
+### What stays unsolved
+
+Nine of the 12 unanswered dev queries still return a result:
+
+- `q29` (no-answer): "what is the maximum refund window in days for card payments"
+- `q30` (no-answer): "which payment provider handles Apple Pay tokens"
+- `q31` (no-answer): "how long does a watering reminder snooze last"
+- `q32` (no-answer): "which crash reporting service does the app use on Android"
+- `q33` (no-answer): "latency"
+- `q34` (no-answer): "dark mode"
+- `q45` (cross-project): "which header makes a repeated charge request safe to retry"
+- `q47` (cross-project): "which tool runs the goose migration job before a deploy"
+- `q48` (cross-project): "which languages does the interface support through i18next"
+
+The rule from the signal analysis (top rerank score of the query at -6.5901 or more, and top dense score at 0.8040 or more) passes 3 of 12 with no lost answer. That rule judges the query, not each result.
+The recall code drops single results instead, and a correct memory can score below the first result. This run did not try a rule on the query.
