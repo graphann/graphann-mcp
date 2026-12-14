@@ -41,12 +41,17 @@ func registerStore(server *mcp.Server, mem *Memory, f *formatter) {
 		Description: "Call this when you learn a durable fact: a decision and its reason, a non-obvious constraint, " +
 			"a fix for a recurring failure, or a user preference. " +
 			"Store one fact per call, and never a secret, personal data, or something the code or git history already records. " +
+			"The tool refuses text that holds a credential, such as a key, token or password, and stores nothing. " +
 			"Writes are deduplicated: a memory that states the same thing as an existing one is skipped. " +
 			"When a fact changed, set replaces to the id of the outdated memory: it stays in the index with a replaced marker, " +
 			"and memory_recall stops returning it. If similar memories exist, the reply lists them: check whether the new one replaces one of them. " +
 			"Without replaces, a changed or contradicting statement is stored beside the old one.",
 		Annotations: writeAnnotations(false),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args StoreArgs) (*mcp.CallToolResult, any, error) {
+		// The check comes before the scope, so a refused text never creates the shared index.
+		if field, kind, found := credentialIn(args); found {
+			return errorResult(credentialRefusal(field, kind).Error()), nil, nil
+		}
 		target, err := mem.forScope(ctx, args.Scope, true)
 		if err != nil {
 			return errorResult(err.Error()), nil, nil

@@ -366,6 +366,9 @@ func (m *Memory) Store(ctx context.Context, args StoreArgs) (StoreResult, error)
 	if text == "" {
 		return StoreResult{}, errors.New("text is required and must be non-empty")
 	}
+	if field, kind, found := credentialIn(args); found {
+		return StoreResult{}, credentialRefusal(field, kind)
+	}
 	if err := m.Ensure(ctx); err != nil {
 		return StoreResult{}, fmt.Errorf("bootstrap: %w", err)
 	}
