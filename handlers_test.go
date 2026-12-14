@@ -82,7 +82,7 @@ type harness struct {
 func newServerSession(t *testing.T, api graphAPI) (*Memory, *mcp.ClientSession) {
 	t.Helper()
 	mem := NewMemory(api, testTenant, testIndex)
-	server := mcp.NewServer(&mcp.Implementation{Name: "graphann-memory", Version: serverVersion}, nil)
+	server := mcp.NewServer(&mcp.Implementation{Name: "graphann-memory", Version: version}, nil)
 	registerStore(server, mem)
 	registerSearch(server, mem)
 	registerRecall(server, mem)
