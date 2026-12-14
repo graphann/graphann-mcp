@@ -119,16 +119,17 @@ func registerRecall(server *mcp.Server, mem *Memory, f *formatter) {
 
 // ForgetArgs is the schema for the memory_forget tool.
 type ForgetArgs struct {
-	ID    *int   `json:"id,omitempty" jsonschema:"optional document id (the #N shown by memory_search, memory_recall and memory_list_recent). Deletes exactly that memory; takes precedence over query."`
-	Query string `json:"query,omitempty" jsonschema:"natural-language description of the memory to forget. Must confidently identify a single memory — refine the query or pass id if results are ambiguous."`
+	ID    *int   `json:"id,omitempty" jsonschema:"document id of the memory to delete (the #N shown by memory_search, memory_recall and memory_list_recent). The only way to delete; takes precedence over query."`
+	Query string `json:"query,omitempty" jsonschema:"natural-language description of the memory to forget. Deletes nothing: lists candidate memories with their ids. Call again with id to delete one."`
 }
 
 func registerForget(server *mcp.Server, mem *Memory, f *formatter) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "memory_forget",
 		Description: "Call this only when the user asks you to forget something, or when a memory is proven wrong. " +
-			"Deletes one memory by document id or by natural-language query. " +
-			"A query deletes the top match only when it is confident and clearly ahead of the runner-up; otherwise candidates are listed so you can retry with an id.",
+			"A delete is permanent and cannot be undone. " +
+			"Pass id to delete that memory. " +
+			"Pass query to list candidate memories without deleting anything.",
 		Annotations: writeAnnotations(true),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args ForgetArgs) (*mcp.CallToolResult, any, error) {
 		q := strings.TrimSpace(args.Query)
@@ -139,8 +140,8 @@ func registerForget(server *mcp.Server, mem *Memory, f *formatter) {
 		if err != nil {
 			return errorResult(err.Error()), nil, nil
 		}
-		if res.Refused != "" {
-			return formatted(f.forgetRefusal(q, res))
+		if !res.Removed {
+			return formatted(f.forgetCandidates(q, res.Candidates))
 		}
 		return formatted(f.forgot(res.Deleted, res.Chunks))
 	})

@@ -27,7 +27,7 @@ const (
 	// testIndexID is the index id the fake assigns to testIndex.
 	testIndexID = "i_proj"
 
-	// scoreHigh clears the forget confidence; scoreMid clears the recall floor only.
+	// scoreHigh clears the dedup threshold; scoreMid clears the recall floor only.
 	scoreHigh = 0.95
 	scoreMid  = 0.6
 	scoreLow  = 0.2
@@ -543,12 +543,12 @@ func TestMemoryForget(t *testing.T) {
 			},
 		},
 		{
-			name: "unknown id is a refusal text, not an error",
-			seed: func(f *fakeAPI) { seedDoc(f, memoryIDPrefix+"a", "kept") },
-			args: map[string]any{"id": 99},
-			contains: []string{
-				"Nothing forgotten — no memory with document id 99",
-			},
+			name:        "unknown id is a tool error and deletes nothing",
+			seed:        func(f *fakeAPI) { seedDoc(f, memoryIDPrefix+"a", "kept") },
+			args:        map[string]any{"id": 99},
+			wantToolErr: true,
+			contains:    []string{"no memory with document id 99"},
+			absent:      []string{"Forgot"},
 			check: func(t *testing.T, f *fakeAPI) {
 				if liveDocs(f) != 1 {
 					t.Errorf("live docs = %d, want 1", liveDocs(f))
@@ -556,41 +556,17 @@ func TestMemoryForget(t *testing.T) {
 			},
 		},
 		{
-			name: "confident unambiguous query deletes the top match",
+			name: "query with one candidate lists it and deletes nothing",
 			seed: func(f *fakeAPI) {
-				seedScored(f, memoryIDPrefix+"a", tabsText, scoreHigh)
-				seedScored(f, memoryIDPrefix+"b", pgText, scoreMid)
+				seedScored(f, memoryIDPrefix+"a", "[kind:fact] "+tabsText, scoreHigh)
+				seedScored(f, memoryIDPrefix+"b", pgText, scoreLow)
 			},
-			args:     map[string]any{"query": "tabs"},
-			contains: []string{"Forgot memory #0", tabsText},
-			check: func(t *testing.T, f *fakeAPI) {
-				if !f.docs[0].deleted || f.docs[1].deleted {
-					t.Errorf("deleted = [%v %v], want [true false]", f.docs[0].deleted, f.docs[1].deleted)
-				}
-			},
-		},
-		{
-			name: "top match below confidence is refused with candidates",
-			seed: func(f *fakeAPI) { seedScored(f, memoryIDPrefix+"a", tabsText, scoreMid) },
 			args: map[string]any{"query": "tabs"},
 			contains: []string{
-				"Refusing to forget — top match score 0.60 is below confidence threshold 0.85",
-				"Candidates (retry with id):", "#0",
+				"Nothing was deleted.", "call memory_forget again with the id",
+				"(#0) [score:0.95 scope:project date:undated kind:fact] " + tabsText,
 			},
-			check: func(t *testing.T, f *fakeAPI) {
-				if liveDocs(f) != 1 {
-					t.Errorf("live docs = %d, want 1", liveDocs(f))
-				}
-			},
-		},
-		{
-			name: "close runner-up makes the query ambiguous and deletes nothing",
-			seed: func(f *fakeAPI) {
-				seedScored(f, memoryIDPrefix+"a", tabsText, scoreHigh)
-				seedScored(f, memoryIDPrefix+"b", pgText, 0.93)
-			},
-			args:     map[string]any{"query": "tabs"},
-			contains: []string{"Refusing to forget — ambiguous", "#0", "#1"},
+			absent: []string{"Forgot", pgText},
 			check: func(t *testing.T, f *fakeAPI) {
 				if liveDocs(f) != 2 {
 					t.Errorf("live docs = %d, want 2", liveDocs(f))
@@ -598,9 +574,44 @@ func TestMemoryForget(t *testing.T) {
 			},
 		},
 		{
-			name:     "query with no match reports nothing forgotten",
+			name: "candidate above the old confidence threshold is not deleted",
+			seed: func(f *fakeAPI) {
+				seedScored(f, memoryIDPrefix+"a", tabsText, scoreHigh)
+				seedScored(f, memoryIDPrefix+"b", pgText, scoreMid)
+			},
 			args:     map[string]any{"query": "tabs"},
-			contains: []string{`Nothing forgotten — no memory matches for "tabs".`},
+			contains: []string{"Nothing was deleted.", "#0", "#1"},
+			absent:   []string{"Forgot"},
+			check: func(t *testing.T, f *fakeAPI) {
+				if liveDocs(f) != 2 {
+					t.Errorf("live docs = %d, want 2", liveDocs(f))
+				}
+			},
+		},
+		{
+			name: "close candidates are all listed and nothing is deleted",
+			seed: func(f *fakeAPI) {
+				seedScored(f, memoryIDPrefix+"a", tabsText, scoreHigh)
+				seedScored(f, memoryIDPrefix+"b", pgText, 0.93)
+			},
+			args:     map[string]any{"query": "tabs"},
+			contains: []string{"Nothing was deleted.", "#0", "#1"},
+			check: func(t *testing.T, f *fakeAPI) {
+				if liveDocs(f) != 2 {
+					t.Errorf("live docs = %d, want 2", liveDocs(f))
+				}
+			},
+		},
+		{
+			name:     "query with no match says so and deletes nothing",
+			seed:     func(f *fakeAPI) { seedScored(f, memoryIDPrefix+"a", pgText, scoreLow) },
+			args:     map[string]any{"query": "tabs"},
+			contains: []string{`No matching memory for "tabs". Nothing was deleted.`},
+			check: func(t *testing.T, f *fakeAPI) {
+				if liveDocs(f) != 1 {
+					t.Errorf("live docs = %d, want 1", liveDocs(f))
+				}
+			},
 		},
 		{
 			name:        "neither id nor query is a tool error",
@@ -964,7 +975,7 @@ func TestToolOutputsAreOneDataBlock(t *testing.T) {
 		{name: "related", tool: toolRelated, args: map[string]any{"id": 0}, seed: seedHostile},
 		{name: "related two hops", tool: toolRelated, args: map[string]any{"id": 0, "hops": 2}, seed: seedHostile},
 		{name: "list_recent", tool: toolListRecent, seed: seedHostile},
-		{name: "forget refusal with candidates", tool: toolForget, args: map[string]any{"query": "x"}, seed: seedHostile},
+		{name: "forget candidates for a query", tool: toolForget, args: map[string]any{"query": "x"}, seed: seedHostile},
 		{name: "forget by id", tool: toolForget, args: map[string]any{"id": 2}, seed: seedHostile},
 		{name: "store duplicate skip", tool: toolStore, args: map[string]any{"text": dupText + " " + guessedClose}, seed: func(f *fakeAPI) {
 			seedScored(f, memoryIDPrefix+"old", dupText+" "+guessedClose, scoreHigh)

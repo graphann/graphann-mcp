@@ -26,11 +26,8 @@ const (
 	dedupSimilarity = 0.8
 	// dedupProbeK is how many neighbours the duplicate check inspects.
 	dedupProbeK = 3
-	// forgetConfidence is the minimum score for the top match to be deleted.
-	forgetConfidence = 0.85
-	// forgetMargin is the minimum score lead the top match needs over the
-	// runner-up document, so a query never deletes one of several lookalikes.
-	forgetMargin = 0.05
+	// maxForgetCandidates caps the memories a forget query lists.
+	maxForgetCandidates = 5
 	// recallMinScore drops weak matches from memory_recall. On the live
 	// index, relevant top hits score >= 0.37 and unrelated queries <= 0.32.
 	recallMinScore = 0.35
@@ -243,42 +240,38 @@ func bigrams(w []string) map[string]bool {
 	return out
 }
 
-// ForgetResult reports the outcome of Forget. Refused is non-empty when
-// nothing was deleted.
+// ForgetResult reports the outcome of Forget. A query only fills Candidates.
 type ForgetResult struct {
-	Refused    string
-	Deleted    Hit
 	Candidates []Hit
+	Deleted    Hit
 	Chunks     int
 	Removed    bool
 }
 
-// Forget deletes one memory, identified by document ID (id) or by a query
-// that must single out one memory with confidence.
+// Forget deletes the memory with document id id. A query never deletes: it returns the
+// candidates, so a similarity score cannot choose what is destroyed.
 func (m *Memory) Forget(ctx context.Context, q string, id *int) (ForgetResult, error) {
+	if id == nil && q == "" {
+		return ForgetResult{}, errors.New("query or id is required")
+	}
 	if err := m.Ensure(ctx); err != nil {
 		return ForgetResult{}, fmt.Errorf("bootstrap: %w", err)
 	}
 	if id != nil {
 		return m.forgetByID(ctx, *id)
 	}
-	hits, err := m.Query(ctx, q, 3, queryOpts{Collapse: true})
+	hits, err := m.Query(ctx, q, maxForgetCandidates, defaultQueryOpts)
 	if err != nil {
 		return ForgetResult{}, fmt.Errorf("forget: search failed: %w", err)
 	}
-	if len(hits) == 0 {
-		return ForgetResult{Refused: "no memory matches"}, nil
+	// A hit without a document id cannot be named in a delete call.
+	cands := hits[:0]
+	for _, h := range hits {
+		if h.HasDoc {
+			cands = append(cands, h)
+		}
 	}
-	top := hits[0]
-	switch {
-	case top.Score < forgetConfidence:
-		return ForgetResult{Refused: fmt.Sprintf("top match score %.2f is below confidence threshold %.2f", top.Score, forgetConfidence), Candidates: hits}, nil
-	case len(hits) > 1 && top.Score-hits[1].Score < forgetMargin:
-		return ForgetResult{Refused: fmt.Sprintf("ambiguous: top two matches score %.2f and %.2f", top.Score, hits[1].Score), Candidates: hits}, nil
-	case !top.HasDoc:
-		return ForgetResult{Refused: fmt.Sprintf("top match %s has no document_id in metadata; cannot delete", top.ChunkID), Candidates: hits}, nil
-	}
-	return m.deleteDoc(ctx, top)
+	return ForgetResult{Candidates: cands}, nil
 }
 
 // Get returns the full text of the memory with document id id.
@@ -300,9 +293,12 @@ func (m *Memory) Get(ctx context.Context, id int) (Hit, error) {
 }
 
 func (m *Memory) forgetByID(ctx context.Context, id int) (ForgetResult, error) {
+	if id < 0 {
+		return ForgetResult{}, fmt.Errorf("no memory with document id %d", id)
+	}
 	doc, err := m.Client.GetDocument(ctx, m.TenantID, m.IndexID, id)
-	if errors.Is(err, graphann.ErrNotFound) {
-		return ForgetResult{Refused: fmt.Sprintf("no memory with document id %d", id)}, nil
+	if errors.Is(err, graphann.ErrNotFound) || (err == nil && (doc == nil || len(doc.Chunks) == 0)) {
+		return ForgetResult{}, fmt.Errorf("no memory with document id %d", id)
 	}
 	if err != nil {
 		return ForgetResult{}, fmt.Errorf("forget: lookup failed: %w", err)

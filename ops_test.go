@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -160,33 +161,85 @@ func TestQueryMinScoreAndHybridPassthrough(t *testing.T) {
 }
 
 func TestForget(t *testing.T) {
+	const (
+		tabs   = "prefers tabs"
+		spaces = "prefers spaces"
+		pg     = "uses postgres"
+	)
+	seed := func(f *fakeAPI, tabsScore, spacesScore float32) {
+		f.docs = []*fakeDoc{
+			{externalID: memoryIDPrefix + "a", chunks: []string{tabs}},
+			{externalID: memoryIDPrefix + "b", chunks: []string{spaces}},
+			{externalID: memoryIDPrefix + "c", chunks: []string{pg}},
+		}
+		f.scores[tabs], f.scores[spaces], f.scores[pg] = tabsScore, spacesScore, 0.2
+	}
+	intPtr := func(i int) *int { return &i }
+	cases := []struct {
+		id          *int
+		name        string
+		query       string
+		wantErr     string
+		tabsScore   float32
+		spacesScore float32
+		wantGone    int // doc id expected deleted, -1 for none
+		wantCands   int
+	}{
+		{name: "id found deletes that memory", id: intPtr(2), tabsScore: 0.9, spacesScore: 0.5, wantGone: 2},
+		{name: "id zero is valid", id: intPtr(0), tabsScore: 0.9, spacesScore: 0.5, wantGone: 0},
+		{name: "id not found is an error", id: intPtr(99), tabsScore: 0.9, spacesScore: 0.5, wantErr: "no memory with document id 99", wantGone: -1},
+		{name: "negative id is an error", id: intPtr(-1), tabsScore: 0.9, spacesScore: 0.5, wantErr: "no memory with document id -1", wantGone: -1},
+		{name: "id wins over query", id: intPtr(2), query: "indentation", tabsScore: 0.99, spacesScore: 0.5, wantGone: 2},
+		{name: "query with one candidate deletes nothing", query: "indentation", tabsScore: 0.99, spacesScore: 0.1, wantGone: -1, wantCands: 1},
+		{name: "close candidates delete nothing", query: "indentation", tabsScore: 0.90, spacesScore: 0.88, wantGone: -1, wantCands: 2},
+		{name: "candidate above the old threshold deletes nothing", query: "indentation", tabsScore: 0.97, spacesScore: 0.5, wantGone: -1, wantCands: 2},
+		{name: "query with no candidate deletes nothing", query: "indentation", tabsScore: 0.1, spacesScore: 0.1, wantGone: -1, wantCands: 0},
+		{name: "neither id nor query is an error", wantErr: "query or id is required", wantGone: -1},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFake()
+			m := readyMemory(t, f)
+			seed(f, c.tabsScore, c.spacesScore)
+			before := liveDocs(f)
+			r, err := m.Forget(context.Background(), c.query, c.id)
+			if c.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), c.wantErr) {
+					t.Fatalf("err = %v, want it to contain %q", err, c.wantErr)
+				}
+			} else if err != nil {
+				t.Fatalf("Forget: %v", err)
+			}
+			wantLive := before
+			if c.wantGone >= 0 {
+				wantLive--
+				if !f.docs[c.wantGone].deleted || !r.Removed || r.Deleted.DocID != c.wantGone {
+					t.Errorf("doc %d must be deleted and named in the result: %+v", c.wantGone, r)
+				}
+			} else if r.Removed {
+				t.Errorf("nothing may be deleted: %+v", r)
+			}
+			if got := liveDocs(f); got != wantLive {
+				t.Errorf("live docs = %d, want %d", got, wantLive)
+			}
+			if c.wantErr == "" && len(r.Candidates) != c.wantCands {
+				t.Errorf("candidates = %d, want %d", len(r.Candidates), c.wantCands)
+			}
+		})
+	}
+}
+
+func TestForgetQueryCapsCandidates(t *testing.T) {
 	f := newFake()
 	m := readyMemory(t, f)
-	ctx := context.Background()
-	f.docs = []*fakeDoc{
-		{chunks: []string{"prefers tabs"}}, {chunks: []string{"prefers spaces"}}, {chunks: []string{"uses postgres"}},
+	for i := range 2 * maxForgetCandidates {
+		text := fmt.Sprintf("memory number %d", i)
+		f.docs = append(f.docs, &fakeDoc{externalID: fmt.Sprintf("%s%d", memoryIDPrefix, i), chunks: []string{text}})
+		f.scores[text] = 0.9
 	}
-	f.scores["prefers tabs"], f.scores["prefers spaces"], f.scores["uses postgres"] = 0.90, 0.88, 0.2
-
-	r, err := m.Forget(ctx, "indentation", nil)
-	if err != nil || r.Removed || !strings.Contains(r.Refused, "ambiguous") || len(r.Candidates) < 2 {
-		t.Fatalf("ambiguous query must be refused with candidates: %+v %v", r, err)
-	}
-	f.scores["prefers spaces"] = 0.5
-	r, _ = m.Forget(ctx, "indentation", nil)
-	if !r.Removed || r.Deleted.DocID != 0 || !f.docs[0].deleted {
-		t.Fatalf("clear winner must be deleted: %+v", r)
-	}
-	f.scores["prefers spaces"] = 0.6
-	if r, _ = m.Forget(ctx, "indentation", nil); r.Removed || !strings.Contains(r.Refused, "below") {
-		t.Fatalf("low confidence must be refused: %+v", r)
-	}
-	id := 2
-	if r, _ = m.Forget(ctx, "", &id); !r.Removed || !f.docs[2].deleted {
-		t.Fatalf("delete by id: %+v", r)
-	}
-	if r, _ = m.Forget(ctx, "", &id); r.Removed || r.Refused == "" {
-		t.Fatalf("second delete must be refused: %+v", r)
+	r, err := m.Forget(context.Background(), "memory", nil)
+	if err != nil || r.Removed || len(r.Candidates) != maxForgetCandidates {
+		t.Fatalf("candidates = %d removed = %v err = %v, want %d, false, nil", len(r.Candidates), r.Removed, err, maxForgetCandidates)
 	}
 }
 

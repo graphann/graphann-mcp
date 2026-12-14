@@ -16,7 +16,8 @@ const (
 	// noCut shows the whole text.
 	noCut = 0
 
-	getToolName = "memory_get"
+	getToolName    = "memory_get"
+	forgetToolName = "memory_forget"
 
 	scopeProject = "project"
 	undatedLabel = "undated"
@@ -194,15 +195,17 @@ func (f *formatter) recent(items []RecentItem, total int) (string, error) {
 	return f.withBlock(fmt.Sprintf("[Memory: %d recent item(s) out of %d total documents]", len(items), total), b.String())
 }
 
-func (f *formatter) forgetRefusal(query string, res ForgetResult) (string, error) {
-	if len(res.Candidates) == 0 {
-		return fmt.Sprintf("Nothing forgotten — %s for %q.", res.Refused, query), nil
+func (f *formatter) forgetCandidates(query string, hits []Hit) (string, error) {
+	if len(hits) == 0 {
+		return fmt.Sprintf("No matching memory for %q. Nothing was deleted.", query), nil
 	}
 	var b strings.Builder
-	for _, h := range res.Candidates {
+	for _, h := range hits {
 		b.WriteString(entry(h, forgetSnippetLen, fmt.Sprintf(candidateScoreSegFmt, h.Score)) + "\n")
 	}
-	return f.withBlock(fmt.Sprintf("Refusing to forget — %s.\nCandidates (retry with id):", res.Refused), b.String())
+	lead := fmt.Sprintf("Nothing was deleted. Found %d candidate(s) for %q. To delete one, call %s again with the id of that memory:",
+		len(hits), query, forgetToolName)
+	return f.withBlock(lead, b.String())
 }
 
 func (f *formatter) forgot(h Hit, chunks int) (string, error) {

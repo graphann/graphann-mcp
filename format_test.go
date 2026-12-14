@@ -165,16 +165,14 @@ func TestHeader(t *testing.T) {
 	f := newFormatter("my-proj", counterNonce())
 	hit := docHit(3, "x")
 	outputs := map[string]func() (string, error){
-		"recall":  func() (string, error) { return f.recall("q", []Hit{hit}) },
-		"search":  func() (string, error) { return f.search("q", []Hit{hit}) },
-		"related": func() (string, error) { return f.related(1, RelatedResult{Hits: []RelatedHit{{Hit: hit}}}) },
-		"recent":  func() (string, error) { return f.recent([]RecentItem{{DocID: 3, Text: "x"}}, 4) },
-		"refusal": func() (string, error) {
-			return f.forgetRefusal("q", ForgetResult{Refused: "r", Candidates: []Hit{hit}})
-		},
-		"forgot": func() (string, error) { return f.forgot(hit, 1) },
-		"dup":    func() (string, error) { return f.duplicate(hit) },
-		"get":    func() (string, error) { return f.get(hit) },
+		"recall":     func() (string, error) { return f.recall("q", []Hit{hit}) },
+		"search":     func() (string, error) { return f.search("q", []Hit{hit}) },
+		"related":    func() (string, error) { return f.related(1, RelatedResult{Hits: []RelatedHit{{Hit: hit}}}) },
+		"recent":     func() (string, error) { return f.recent([]RecentItem{{DocID: 3, Text: "x"}}, 4) },
+		"candidates": func() (string, error) { return f.forgetCandidates("q", []Hit{hit}) },
+		"forgot":     func() (string, error) { return f.forgot(hit, 1) },
+		"dup":        func() (string, error) { return f.duplicate(hit) },
+		"get":        func() (string, error) { return f.get(hit) },
 	}
 	for name, run := range outputs {
 		t.Run(name, func(t *testing.T) {
@@ -199,10 +197,10 @@ func TestHeader(t *testing.T) {
 func TestEmptyResultsHaveNoBlock(t *testing.T) {
 	f := newFormatter("proj", counterNonce())
 	for name, run := range map[string]func() (string, error){
-		"recall":  func() (string, error) { return f.recall("q", nil) },
-		"search":  func() (string, error) { return f.search("q", nil) },
-		"related": func() (string, error) { return f.related(3, RelatedResult{Legacy: true}) },
-		"refusal": func() (string, error) { return f.forgetRefusal("q", ForgetResult{Refused: "no memory matches"}) },
+		"recall":        func() (string, error) { return f.recall("q", nil) },
+		"search":        func() (string, error) { return f.search("q", nil) },
+		"related":       func() (string, error) { return f.related(3, RelatedResult{Legacy: true}) },
+		"no candidates": func() (string, error) { return f.forgetCandidates("q", nil) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			out, err := run()
@@ -343,10 +341,18 @@ func TestSearchRelatedRecentLines(t *testing.T) {
 			t.Errorf("recent output:\n%s", out)
 		}
 	})
-	t.Run("refusal lists candidates inside the block", func(t *testing.T) {
-		out, _ := f.forgetRefusal("q", ForgetResult{Refused: "ambiguous", Candidates: []Hit{docHit(0, "a"), docHit(1, "b")}})
-		if !strings.Contains(out, "Refusing to forget — ambiguous.\nCandidates (retry with id):\n") || strings.Count(out, "[score:0.90 ") != 2 {
-			t.Errorf("refusal output:\n%s", out)
+	t.Run("candidates are listed inside the block and nothing was deleted", func(t *testing.T) {
+		out, _ := f.forgetCandidates("q", []Hit{docHit(0, "a"), docHit(1, "b")})
+		lead, _, _ := strings.Cut(out, "\n")
+		if !strings.Contains(lead, "Nothing was deleted.") || !strings.Contains(lead, "memory_forget again with the id") ||
+			strings.Count(out, "[score:0.90 ") != 2 || !strings.Contains(out, "(#0) ") || !strings.Contains(out, "(#1) ") {
+			t.Errorf("candidates output:\n%s", out)
+		}
+	})
+	t.Run("candidate text is cut with the cut marker", func(t *testing.T) {
+		out, _ := f.forgetCandidates("q", []Hit{docHit(4, strings.Repeat("z", 3*forgetSnippetLen))})
+		if !strings.Contains(out, fmt.Sprintf("[cut: %d of %d chars; full text: memory_get id=4]", forgetSnippetLen, 3*forgetSnippetLen)) {
+			t.Errorf("candidates output:\n%s", out)
 		}
 	})
 }
