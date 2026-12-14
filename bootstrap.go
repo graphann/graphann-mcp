@@ -123,8 +123,18 @@ func ensureIndex(ctx context.Context, api graphAPI, tenantID, tenantSlug, slug, 
 	}
 	for _, cand := range []string{slug, qualified} {
 		created, err := api.CreateIndex(ctx, tenantID, graphann.CreateIndexRequest{ID: cand, Name: slug, Description: desc})
-		if errors.Is(err, graphann.ErrConflict) && cand != qualified {
-			continue
+		if errors.Is(err, graphann.ErrConflict) {
+			// A parallel process of this tenant can have created the index first.
+			id, found, lerr := lookupIndex(ctx, api, tenantID, cand)
+			if lerr != nil {
+				return "", lerr
+			}
+			if found {
+				return id, nil
+			}
+			if cand != qualified {
+				continue
+			}
 		}
 		if err != nil {
 			return "", fmt.Errorf("create index %q: %w", cand, err)
