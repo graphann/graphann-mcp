@@ -22,6 +22,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	graphann "github.com/graphann/graphann-client-go"
@@ -148,15 +149,28 @@ func bootstrapAtStart(ctx context.Context, mem *Memory) {
 // serve runs the server on t at once and bootstraps in the background, so the agent gets the answer
 // to initialize without waiting for GraphANN. A tool call that arrives during the bootstrap waits
 // on the lock of Ensure. When the server ends, serve cancels the bootstrap and waits for it.
-func serve(ctx context.Context, server *mcp.Server, t mcp.Transport, mem *Memory, timeout time.Duration) error {
-	bctx, cancel := context.WithTimeout(ctx, timeout)
-	done := make(chan struct{})
+func serve(ctx context.Context, server *mcp.Server, t mcp.Transport, mem *Memory, timeout time.Duration, tasks ...func(context.Context)) error {
+	sctx, stop := context.WithCancel(ctx)
+	defer stop()
+	bctx, cancel := context.WithTimeout(sctx, timeout)
+	defer cancel()
+	var wg sync.WaitGroup
+	wg.Add(1 + len(tasks))
 	go func() {
-		defer close(done)
+		defer wg.Done()
 		bootstrapAtStart(bctx, mem)
 	}()
+	// A background task, such as the update check, ends with the server and never delays it.
+	for _, task := range tasks {
+		go func() {
+			defer wg.Done()
+			task(sctx)
+		}()
+	}
 	err := server.Run(ctx, t)
-	cancel()
+	stop()
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
 	select {
 	case <-done:
 	case <-time.After(shutdownWait):
@@ -205,6 +219,7 @@ func main() {
 		log.Fatalf("store format: %v", err)
 	}
 	storeFrom := registerStoreFlag(flag.CommandLine, envStore)
+	noUpdateCheck := flag.Bool("no-update-check", false, "do not look for a newer release (or $"+updateCheckEnv+"=0)")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 
@@ -220,6 +235,11 @@ func main() {
 		// stdout is safe here: we're exiting before the MCP loop starts.
 		_, _ = os.Stdout.WriteString(versionLine() + "\n")
 		return
+	}
+
+	checkUpdates, updateWarning := updateCheckSetting(os.Getenv, *noUpdateCheck)
+	if updateWarning != "" {
+		log.Printf("warning: %s", updateWarning)
 	}
 
 	ctx := context.Background()
@@ -260,7 +280,13 @@ func main() {
 
 	server := newServer(mem, randomNonce, rc)
 
-	if err := serve(ctx, server, &mcp.StdioTransport{}, mem, bootstrapTimeout); err != nil {
+	var tasks []func(context.Context)
+	if checkUpdates && version != devVersion {
+		if checker := newUpdateChecker(version); checker != nil {
+			tasks = append(tasks, checker.Run)
+		}
+	}
+	if err := serve(ctx, server, &mcp.StdioTransport{}, mem, bootstrapTimeout, tasks...); err != nil {
 		log.Fatalf("server exited: %v", err)
 	}
 }
