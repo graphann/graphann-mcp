@@ -221,11 +221,15 @@ func mainWorktree(porcelain string) (dir string, bare bool) {
 }
 
 // normaliseRemote reduces a remote URL to "host/path" and returns it with the
-// repository name. It drops the scheme, userinfo, port, a trailing ".git" and
+// repository name. It drops the query, fragment, scheme, userinfo, port, a trailing ".git" and
 // trailing slashes, and lower-cases the host. It returns empty strings when
 // the URL names no repository. Credentials never leave this function.
 func normaliseRemote(raw string) (canon, repo string) {
 	s := strings.TrimSpace(raw)
+	// Query and fragment can carry a token; cut them before any other step.
+	if i := strings.IndexAny(s, "?#"); i >= 0 {
+		s = s[:i]
+	}
 	if s == "" {
 		return "", ""
 	}

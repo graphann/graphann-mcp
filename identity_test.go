@@ -247,6 +247,11 @@ func TestNormaliseRemote(t *testing.T) {
 		{"https://user:" + testToken + "@github.com/o/r.git", "github.com/o/r", "r"},
 		{"user:" + testToken + "@github.com:o/r.git", "github.com/o/r", "r"},
 		{"https://" + testToken + "@github.com/o/r", "github.com/o/r", "r"},
+		{"https://host/o/r.git?private_token=" + testToken, "host/o/r", "r"},
+		{"https://host/o/r/?x=" + testToken, "host/o/r", "r"},
+		{"https://host/o/r#tok=" + testToken, "host/o/r", "r"},
+		{"git@host:o/r.git?token=" + testToken, "host/o/r", "r"},
+		{"/srv/git/r.git?token=" + testToken, "/srv/git/r", "r"},
 		{"/srv/git/r.git", "/srv/git/r", "r"},
 		{"file:///srv/git/r.git", "/srv/git/r", "r"},
 		{"", "", ""},
@@ -296,23 +301,52 @@ func TestResolveProjectIndexSameRemoteOneIdentity(t *testing.T) {
 }
 
 func TestResolveProjectIndexKeepsCredentialsOut(t *testing.T) {
-	withToken := "https://alice:" + testToken + "@github.com/o/r.git"
 	plain := "https://github.com/o/r.git"
-	got := mustResolve(t, remoteGit(withToken), "/work/proj")
-	if want := mustResolve(t, remoteGit(plain), "/work/proj"); got != want {
-		t.Fatalf("credentials change the identity: %+v vs %+v", got, want)
+	forms := []string{
+		"https://alice:" + testToken + "@github.com/o/r.git",
+		"https://github.com/o/r.git?private_token=" + testToken,
+		"https://github.com/o/r/?x=" + testToken,
+		"https://github.com/o/r#tok=" + testToken,
+		"git@github.com:o/r.git?token=" + testToken,
 	}
-
-	m := NewProjectMemory(newFake(), "u-claude", got)
-	for label, text := range map[string]string{
-		"slug": got.Slug, "legacy": got.Legacy, "resolution": got.Resolution, "log": m.bootstrapLine(),
-	} {
-		for _, secret := range []string{testToken, "alice", "github.com"} {
-			if strings.Contains(text, secret) {
-				t.Errorf("%s %q contains %q", label, text, secret)
+	want := mustResolve(t, remoteGit(plain), "/work/proj")
+	for _, form := range forms {
+		t.Run(form, func(t *testing.T) {
+			got := mustResolve(t, remoteGit(form), "/work/proj")
+			if got != want {
+				t.Fatalf("credentials change the identity: %+v vs %+v", got, want)
 			}
-		}
+			m := NewProjectMemory(newFake(), "u-claude", got)
+			for label, text := range map[string]string{
+				"slug": got.Slug, "legacy": got.Legacy, "resolution": got.Resolution, "log": m.bootstrapLine(),
+			} {
+				for _, secret := range []string{testToken, "alice", "github.com", "private-token", "token"} {
+					if strings.Contains(strings.ToLower(text), strings.ToLower(secret)) {
+						t.Errorf("%s %q contains %q", label, text, secret)
+					}
+				}
+			}
+			// A failed origin read must not echo the URL either.
+			bad := fakeGit{out: map[string]string{"rev-parse": "/work/proj/.git\n", "worktree": "worktree /work/proj\n\n"}, err: nil}
+			_, err := resolveProjectIndex(context.Background(), failingConfigGit{bad, errors.New("bad " + form)}, "/work/proj")
+			if err == nil || strings.Contains(err.Error(), testToken) || strings.Contains(err.Error(), "github.com") {
+				t.Fatalf("error = %v, want one without the URL", err)
+			}
+		})
 	}
+}
+
+// failingConfigGit answers like inner but fails the config call with err.
+type failingConfigGit struct {
+	inner fakeGit
+	err   error
+}
+
+func (f failingConfigGit) Output(ctx context.Context, dir string, args ...string) (string, error) {
+	if args[0] == "config" {
+		return "", f.err
+	}
+	return f.inner.Output(ctx, dir, args...)
 }
 
 func TestResolveProjectEnvWins(t *testing.T) {

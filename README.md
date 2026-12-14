@@ -160,7 +160,7 @@ Names are converted to a safe identifier ("slug"). The slug is lower case, uses 
 
 An empty legacy index never wins. A start that stored nothing creates an empty index, and it must not hide the identity index.
 
-The identity is the repository name, then `-`, then 8 hex characters of a hash. If the repository has a remote `origin`, the hash covers `host/owner/repo`. The server removes the scheme, the user name and password, the port and the `.git` suffix before it hashes. The same remote written as `git@host:owner/repo` or `https://host/owner/repo` gives one identity. If the repository has no remote, the hash covers the path of the git common directory.
+The identity is the repository name, then `-`, then 8 hex characters of a hash. If the repository has a remote `origin`, the hash covers `host/owner/repo`. The server removes the query, the fragment, the scheme, the user name and password, the port and the `.git` suffix before it hashes. The same remote written as `git@host:owner/repo` or `https://host/owner/repo` gives one identity. If the repository has no remote, the hash covers the path of the git common directory.
 
 A git worktree and every subdirectory give the same name as the main checkout. For a bare repository, the name is the directory name without `.git`. Two clones of one repository with the same remote share one memory. Two clones without a remote have separate memories.
 
