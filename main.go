@@ -14,11 +14,15 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"math"
+	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -188,6 +192,164 @@ func checkIndexName(slug string) error {
 	return nil
 }
 
+const (
+	// apiKeyEnv and apiKeyFileEnv name the API key. There is no flag: a flag shows in the process list.
+	apiKeyEnv     = "GRAPHANN_API_KEY"      // #nosec G101 -- the name of an environment variable, not a credential
+	apiKeyFileEnv = "GRAPHANN_API_KEY_FILE" // #nosec G101 -- the name of an environment variable, not a credential
+	// caFileEnv names a PEM file of extra certificate authorities, for a private CA.
+	caFileEnv = "GRAPHANN_CA_FILE"
+	// plainHTTPWarning is logged once when the URL is plain http to a host that is not this machine.
+	plainHTTPWarning = "warning: GRAPHANN_URL is plain http to a host that is not this machine: the data is not encrypted and no API key is used. Use https."
+)
+
+// apiKeyFromEnv returns the API key from GRAPHANN_API_KEY or from the file that GRAPHANN_API_KEY_FILE
+// names, or "" when neither is set. Setting both is an error. No error text holds the key.
+func apiKeyFromEnv(getenv func(string) string, readFile func(string) ([]byte, error)) (string, error) {
+	direct := strings.TrimSpace(getenv(apiKeyEnv))
+	path := strings.TrimSpace(getenv(apiKeyFileEnv))
+	switch {
+	case direct != "" && path != "":
+		return "", fmt.Errorf("%s and %s are both set: use one", apiKeyEnv, apiKeyFileEnv)
+	case path != "":
+		raw, err := readFile(path)
+		if err != nil {
+			return "", fmt.Errorf("%s: cannot read the key file: %w", apiKeyFileEnv, err)
+		}
+		key := strings.TrimSpace(string(raw))
+		if key == "" {
+			return "", fmt.Errorf("%s: the key file is empty", apiKeyFileEnv)
+		}
+		return key, nil
+	}
+	return direct, nil
+}
+
+// isLoopbackHost judges the literal host of a URL and resolves nothing.
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// transportCheck judges the URL of GraphANN. A key over plain http to a host that is not loopback is
+// an error. Plain http to such a host without a key is a warning.
+func transportCheck(rawURL string, haveKey bool) (warning string, err error) {
+	u, perr := url.Parse(rawURL)
+	if perr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return "", errors.New("GRAPHANN_URL must be an http or https URL")
+	}
+	if u.Scheme == "https" || isLoopbackHost(u.Hostname()) {
+		return "", nil
+	}
+	if haveKey {
+		return "", fmt.Errorf("an API key over plain http to %s would travel in clear text: use https, or a loopback address for a local proxy", u.Hostname())
+	}
+	return plainHTTPWarning, nil
+}
+
+// tlsConfigFor returns the TLS settings: TLS 1.2 or later, the system roots, and the certificates
+// of the PEM file when caFile is set. There is no way to skip verification.
+func tlsConfigFor(caFile string, readFile func(string) ([]byte, error)) (*tls.Config, error) {
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if caFile == "" {
+		return cfg, nil
+	}
+	pemBytes, err := readFile(caFile)
+	if err != nil {
+		return nil, fmt.Errorf("%s: cannot read the file: %w", caFileEnv, err)
+	}
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		return nil, fmt.Errorf("%s: the file holds no PEM certificate", caFileEnv)
+	}
+	cfg.RootCAs = pool
+	return cfg, nil
+}
+
+// clientSettings holds what the GraphANN client needs from the environment.
+type clientSettings struct {
+	Retry  graphann.RetryPolicy
+	URL    string
+	Tenant string
+	APIKey string
+	CAFile string
+}
+
+// keyedAPI adds a hint to a refusal of the API key at bootstrap. The server checks a key against the
+// tenant in the header, so a key of another tenant is refused with 401 or 403.
+type keyedAPI struct {
+	*graphann.Client
+	tenant string
+}
+
+func (k keyedAPI) hint(err error) error {
+	if errors.Is(err, graphann.ErrUnauthorized) || errors.Is(err, graphann.ErrForbidden) {
+		return fmt.Errorf("%w: GraphANN refused the API key for tenant t_%s. The key must belong to that tenant: set GRAPHANN_TENANT to the tenant of the key", err, k.tenant)
+	}
+	return err
+}
+
+func (k keyedAPI) GetTenant(ctx context.Context, id string) (*graphann.Tenant, error) {
+	t, err := k.Client.GetTenant(ctx, id)
+	return t, k.hint(err)
+}
+
+func (k keyedAPI) CreateTenant(ctx context.Context, r graphann.CreateTenantRequest) (*graphann.Tenant, error) {
+	t, err := k.Client.CreateTenant(ctx, r)
+	return t, k.hint(err)
+}
+
+func (k keyedAPI) GetIndex(ctx context.Context, tenantID, indexID string) (*graphann.Index, error) {
+	ix, err := k.Client.GetIndex(ctx, tenantID, indexID)
+	return ix, k.hint(err)
+}
+
+func (k keyedAPI) ListIndexes(ctx context.Context, tenantID string) (*graphann.ListIndexesResponse, error) {
+	l, err := k.Client.ListIndexes(ctx, tenantID)
+	return l, k.hint(err)
+}
+
+func (k keyedAPI) CreateIndex(ctx context.Context, tenantID string, r graphann.CreateIndexRequest) (*graphann.Index, error) {
+	ix, err := k.Client.CreateIndex(ctx, tenantID, r)
+	return ix, k.hint(err)
+}
+
+// LookupEntry keeps the metadata lookup of the plain client.
+func (k keyedAPI) LookupEntry(ctx context.Context, tenantID, indexID, ext string) (*graphann.ListDocumentEntry, error) {
+	return sdkLookup{k.Client}.LookupEntry(ctx, tenantID, indexID, ext)
+}
+
+// buildAPI builds the GraphANN client from the settings. It returns the API for Memory, a closer, and
+// a warning line to log, or an error that stops the start.
+func buildAPI(s clientSettings) (api graphAPI, closer func() error, warning string, err error) {
+	warning, err = transportCheck(s.URL, s.APIKey != "")
+	if err != nil {
+		return nil, nil, "", err
+	}
+	tlsCfg, err := tlsConfigFor(s.CAFile, os.ReadFile)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	opts := []graphann.Option{graphann.WithBaseURL(s.URL), graphann.WithRetryPolicy(s.Retry), graphann.WithTLSConfig(tlsCfg)}
+	if s.APIKey != "" {
+		// The server expects the id of the tenant, which is "t_" and the tenant name.
+		opts = append(opts, graphann.WithAPIKey("t_"+s.Tenant, s.APIKey))
+	}
+	sdk, err := graphann.NewClient(opts...)
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("graphann client: %w", err)
+	}
+	if s.APIKey != "" {
+		return keyedAPI{Client: sdk, tenant: s.Tenant}, sdk.Close, warning, nil
+	}
+	return sdk, sdk.Close, warning, nil
+}
+
 // versionLine returns the -version output without a trailing newline.
 func versionLine() string {
 	if version == devVersion {
@@ -219,6 +381,10 @@ func main() {
 		log.Fatalf("store format: %v", err)
 	}
 	storeFrom := registerStoreFlag(flag.CommandLine, envStore)
+	apiKey, err := apiKeyFromEnv(os.Getenv, os.ReadFile)
+	if err != nil {
+		log.Fatalf("start refused: %v", err)
+	}
 	noUpdateCheck := flag.Bool("no-update-check", false, "do not look for a newer release (or $"+updateCheckEnv+"=0)")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
@@ -267,16 +433,18 @@ func main() {
 	retry.MaxAttempts = 8
 	retry.MaxBackoff = 5 * time.Second
 
-	sdk, err := graphann.NewClient(
-		graphann.WithBaseURL(*url),
-		graphann.WithRetryPolicy(retry),
-	)
+	api, closeAPI, transportWarning, err := buildAPI(clientSettings{
+		URL: *url, Tenant: *tenant, APIKey: apiKey, CAFile: strings.TrimSpace(os.Getenv(caFileEnv)), Retry: retry,
+	})
 	if err != nil {
-		log.Fatalf("graphann client: %v", err)
+		log.Fatalf("start refused: %v", err)
 	}
-	defer func() { _ = sdk.Close() }()
+	defer func() { _ = closeAPI() }()
+	if transportWarning != "" {
+		log.Print(transportWarning)
+	}
 
-	mem := NewResolvingMemory(sdk, *tenant, resolve).WithMetadataMode(storeFrom())
+	mem := NewResolvingMemory(api, *tenant, resolve).WithMetadataMode(storeFrom())
 
 	server := newServer(mem, randomNonce, rc)
 

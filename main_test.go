@@ -3,10 +3,15 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
+	"encoding/pem"
 	"errors"
 	"flag"
+	"io"
 	"log"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	graphann "github.com/graphann/graphann-client-go"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -572,4 +578,331 @@ func TestBinaryAnswersInitializeWithoutAReachableGraphANN(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("no answer to initialize")
 	}
+}
+
+// testKey is a recognisable value that must never appear in a log line, an error or a tool result.
+// It is built from parts so that no scanner takes the source for a credential.
+var testKey = "KEY" + "-" + "7f3a9c1e5b2d4086"
+
+type fileData struct {
+	err  error
+	body string
+}
+
+func readerOf(files map[string]fileData) func(string) ([]byte, error) {
+	return func(path string) ([]byte, error) {
+		f, ok := files[path]
+		if !ok {
+			return nil, os.ErrNotExist
+		}
+		return []byte(f.body), f.err
+	}
+}
+
+func TestAPIKeyFromEnv(t *testing.T) {
+	files := map[string]fileData{
+		"/k/key":     {body: "  " + testKey + "\n"},
+		"/k/empty":   {body: " \n"},
+		"/k/unreads": {err: errors.New("permission denied")},
+	}
+	tests := []struct {
+		name    string
+		env     map[string]string
+		want    string
+		wantErr bool
+	}{
+		{"none", nil, "", false},
+		{"blank is none", map[string]string{apiKeyEnv: "   "}, "", false},
+		{"key in the variable", map[string]string{apiKeyEnv: " " + testKey + " "}, testKey, false},
+		{"key in a file, white space trimmed", map[string]string{apiKeyFileEnv: "/k/key"}, testKey, false},
+		{"both set", map[string]string{apiKeyEnv: testKey, apiKeyFileEnv: "/k/key"}, "", true},
+		{"missing file", map[string]string{apiKeyFileEnv: "/k/none"}, "", true},
+		{"unreadable file", map[string]string{apiKeyFileEnv: "/k/unreads"}, "", true},
+		{"empty file", map[string]string{apiKeyFileEnv: "/k/empty"}, "", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := apiKeyFromEnv(func(k string) string { return tc.env[k] }, readerOf(files))
+			if (err != nil) != tc.wantErr || got != tc.want {
+				t.Fatalf("got (%q, %v), want (%q, wantErr %v)", got, err, tc.want, tc.wantErr)
+			}
+			if err != nil && strings.Contains(err.Error(), testKey) {
+				t.Errorf("error %q shows the key", err)
+			}
+		})
+	}
+}
+
+func TestTransportCheck(t *testing.T) {
+	tests := []struct {
+		name     string
+		url      string
+		key      bool
+		wantWarn bool
+		wantErr  bool
+	}{
+		{"https with a key", "https://graphann.example.com:38888", true, false, false},
+		{"https without a key", "https://graphann.example.com", false, false, false},
+		{"http with a key to a remote host", "http://10.0.1.21:38888", true, false, true},
+		{"http with a key to a named remote host", "http://graphann.example.com", true, false, true},
+		{"http with a key to 127.0.0.1", "http://127.0.0.1:38899", true, false, false},
+		{"http with a key to another 127 address", "http://127.5.6.7:1", true, false, false},
+		{"http with a key to localhost", "http://localhost:38888", true, false, false},
+		{"http with a key to [::1]", "http://[::1]:38888", true, false, false},
+		{"http with a key to a name that only starts with localhost", "http://localhost.evil.example", true, false, true},
+		{"http without a key to a remote host", "http://10.0.1.21:38888", false, true, false},
+		{"http without a key to loopback", "http://127.0.0.1:38899", false, false, false},
+		{"not a URL", "://bad", false, false, true},
+		{"another scheme", "ftp://example.com", false, false, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			warn, err := transportCheck(tc.url, tc.key)
+			if (err != nil) != tc.wantErr || (warn != "") != tc.wantWarn {
+				t.Fatalf("warning = %q, err = %v, want warn %v, err %v", warn, err, tc.wantWarn, tc.wantErr)
+			}
+			if tc.wantWarn && warn != plainHTTPWarning {
+				t.Errorf("warning = %q, want the fixed line", warn)
+			}
+		})
+	}
+	t.Run("the error says why and does not echo user info", func(t *testing.T) {
+		_, err := transportCheck("http://user:pw@example.com", true)
+		if err == nil || !strings.Contains(err.Error(), "plain http") || strings.Contains(err.Error(), "pw") {
+			t.Errorf("err = %v", err)
+		}
+	})
+}
+
+func TestPlainHTTPWarningText(t *testing.T) {
+	const want = "warning: GRAPHANN_URL is plain http to a host that is not this machine: the data is not encrypted and no API key is used. Use https."
+	if plainHTTPWarning != want || strings.Contains(plainHTTPWarning, "\n") {
+		t.Errorf("plainHTTPWarning = %q", plainHTTPWarning)
+	}
+}
+
+func fastRetry() graphann.RetryPolicy {
+	p := graphann.DefaultRetryPolicy()
+	p.MaxAttempts = 1
+	return p
+}
+
+func TestKeyIsSentWithTheTenant(t *testing.T) {
+	var mu sync.Mutex
+	var seen []http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.Header.Clone())
+		mu.Unlock()
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+	for _, tc := range []struct {
+		name string
+		key  string
+		want bool
+	}{{"with a key", testKey, true}, {"without a key", "", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
+			seen = nil
+			mu.Unlock()
+			api, closer, _, err := buildAPI(clientSettings{URL: srv.URL, Tenant: "nvm-claude", APIKey: tc.key, Retry: fastRetry()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = closer() }()
+			_, _ = api.GetTenant(context.Background(), "t_nvm-claude")
+			mu.Lock()
+			defer mu.Unlock()
+			if len(seen) == 0 {
+				t.Fatal("the server saw no request")
+			}
+			h := seen[0]
+			if tc.want && (h.Get("X-API-Key") != testKey || h.Get("X-Tenant-ID") != "t_nvm-claude") {
+				t.Errorf("headers = %v, want the key and the server tenant id", h)
+			}
+			if !tc.want && (h.Get("X-API-Key") != "" || h.Get("X-Tenant-ID") != "") {
+				t.Errorf("headers = %v, want no auth header without a key", h)
+			}
+		})
+	}
+}
+
+func TestACertificateAuthorityFile(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"t_nvm-claude"}`)
+	}))
+	t.Cleanup(srv.Close)
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	if err := os.WriteFile(caPath, pemBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("with the CA the call works", func(t *testing.T) {
+		api, closer, _, err := buildAPI(clientSettings{URL: srv.URL, Tenant: "nvm-claude", APIKey: testKey, CAFile: caPath, Retry: fastRetry()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = closer() }()
+		if tn, err := api.GetTenant(context.Background(), "t_nvm-claude"); err != nil || tn.ID != "t_nvm-claude" {
+			t.Errorf("tenant = %+v, err = %v", tn, err)
+		}
+	})
+	t.Run("without the CA the first call fails with a readable TLS error and no key", func(t *testing.T) {
+		api, closer, _, err := buildAPI(clientSettings{URL: srv.URL, Tenant: "nvm-claude", APIKey: testKey, Retry: fastRetry()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = closer() }()
+		_, err = api.GetTenant(context.Background(), "t_nvm-claude")
+		if err == nil || !strings.Contains(err.Error(), "certificate") {
+			t.Fatalf("err = %v, want a certificate error", err)
+		}
+		if strings.Contains(err.Error(), testKey) {
+			t.Errorf("error %q shows the key", err)
+		}
+	})
+	t.Run("an invalid CA file is a start error", func(t *testing.T) {
+		bad := filepath.Join(t.TempDir(), "bad.pem")
+		if err := os.WriteFile(bad, []byte("not a certificate"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := buildAPI(clientSettings{URL: srv.URL, Tenant: "x", CAFile: bad}); err == nil {
+			t.Error("want an error for a file without a certificate")
+		}
+		if _, _, _, err := buildAPI(clientSettings{URL: srv.URL, Tenant: "x", CAFile: filepath.Join(t.TempDir(), "none")}); err == nil {
+			t.Error("want an error for a missing file")
+		}
+	})
+	t.Run("the TLS floor is 1.2", func(t *testing.T) {
+		cfg, err := tlsConfigFor("", os.ReadFile)
+		if err != nil || cfg.MinVersion != tls.VersionTLS12 || cfg.InsecureSkipVerify {
+			t.Errorf("config = %+v, err = %v", cfg, err)
+		}
+	})
+}
+
+func TestBuildAPIRefusesAKeyOverRemotePlainHTTP(t *testing.T) {
+	_, _, _, err := buildAPI(clientSettings{URL: "http://10.0.1.21:38888", Tenant: "x", APIKey: testKey})
+	if err == nil || strings.Contains(err.Error(), testKey) {
+		t.Errorf("err = %v, want a refusal that does not show the key", err)
+	}
+}
+
+func TestARefusedKeyGivesAClearError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusUnauthorized) }))
+	t.Cleanup(srv.Close)
+	api, closer, _, err := buildAPI(clientSettings{URL: srv.URL, Tenant: "nvm-claude", APIKey: testKey, Retry: fastRetry()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = closer() }()
+	done := make(chan error, 1)
+	go func() {
+		done <- NewMemory(api, "nvm-claude", "proj").Ensure(context.Background())
+	}()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "must belong to") || !strings.Contains(err.Error(), "GRAPHANN_TENANT") {
+			t.Fatalf("err = %v, want a hint about the tenant of the key", err)
+		}
+		if strings.Contains(err.Error(), testKey) {
+			t.Errorf("error %q shows the key", err)
+		}
+	case <-time.After(callBound):
+		t.Fatal("the first call hung")
+	}
+}
+
+func TestTheKeyNeverShowsInLogsOrTools(t *testing.T) {
+	logs := captureSyncLog(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusUnauthorized) }))
+	t.Cleanup(srv.Close)
+	api, closer, warn, err := buildAPI(clientSettings{URL: srv.URL, Tenant: "nvm-claude", APIKey: testKey, Retry: fastRetry()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = closer() }()
+	if warn != "" {
+		log.Print(warn)
+	}
+	s := startServe(t, NewMemory(api, "nvm-claude", "proj"), testBootstrap)
+	var texts []string
+	for range 2 {
+		res, err := s.call(t, toolRecall, map[string]any{"query": "anything"})
+		if err != nil || !res.IsError {
+			t.Fatalf("err = %v, res = %+v, want an error result", err, res)
+		}
+		texts = append(texts, textOf(res))
+	}
+	s.stop(t)
+	all := logs.String() + strings.Join(texts, "\n")
+	if strings.Contains(all, testKey) {
+		t.Errorf("the key shows in a log line or a tool result:\n%s", all)
+	}
+	if !strings.Contains(logs.String(), "initial bootstrap failed") {
+		t.Errorf("the failing bootstrap must be logged, so the test sees it:\n%s", logs.String())
+	}
+}
+
+func TestVersionAndHelpNeverShowTheKey(t *testing.T) {
+	bin := buildBinary(t)
+	for _, args := range [][]string{{"-version"}, {"-h"}} {
+		cmd := exec.Command(bin, args...)
+		cmd.Env = append(os.Environ(), apiKeyEnv+"="+testKey)
+		out, _ := cmd.CombinedOutput()
+		if strings.Contains(string(out), testKey) {
+			t.Errorf("%v shows the key:\n%s", args, out)
+		}
+	}
+}
+
+func TestStartRefusalsOfTheTransport(t *testing.T) {
+	bin := buildBinary(t)
+	keyFile := filepath.Join(t.TempDir(), "key")
+	if err := os.WriteFile(keyFile, []byte(testKey+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		want string
+		env  []string
+	}{
+		{"a key over remote plain http", "plain http", []string{"GRAPHANN_URL=http://10.0.1.21:38888", apiKeyEnv + "=" + testKey}},
+		{"the key variable and the key file", apiKeyFileEnv, []string{apiKeyEnv + "=" + testKey, apiKeyFileEnv + "=" + keyFile}},
+		{"an unreadable key file", apiKeyFileEnv, []string{apiKeyFileEnv + "=/nonexistent/key"}},
+		{"a bad CA file", caFileEnv, []string{"GRAPHANN_URL=https://127.0.0.1:9", caFileEnv + "=/nonexistent/ca.pem"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cmd := exec.Command(bin)
+			cmd.Env = append(os.Environ(), c.env...)
+			cmd.Stdin = strings.NewReader("")
+			out, err := cmd.CombinedOutput()
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) {
+				t.Fatalf("err = %v, want a non-zero exit\n%s", err, out)
+			}
+			if !strings.Contains(string(out), c.want) || strings.Contains(string(out), testKey) {
+				t.Errorf("output must name %q and not show the key:\n%s", c.want, out)
+			}
+		})
+	}
+	t.Run("plain http without a key warns once and starts", func(t *testing.T) {
+		cmd := exec.Command(bin)
+		cmd.Env = append(os.Environ(), "GRAPHANN_URL=http://10.255.255.1:1", "GRAPHANN_INDEX=proj")
+		stdin, _ := cmd.StdinPipe()
+		var stderr syncBuffer
+		cmd.Stderr = &stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(500 * time.Millisecond)
+		_ = stdin.Close()
+		_ = cmd.Wait()
+		if n := strings.Count(stderr.String(), plainHTTPWarning); n != 1 {
+			t.Errorf("warning lines = %d, want 1\n%s", n, stderr.String())
+		}
+	})
 }
