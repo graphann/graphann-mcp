@@ -352,3 +352,78 @@ Nine of the 12 unanswered dev queries still return a result:
 
 The rule from the signal analysis (top rerank score of the query at -6.5901 or more, and top dense score at 0.8040 or more) passes 3 of 12 with no lost answer. That rule judges the query, not each result.
 The recall code drops single results instead, and a correct memory can score below the first result. This run did not try a rule on the query.
+
+### Round 2: a rule on the whole query (GRAPH-417)
+
+Cause of the miss in round 1: the gate worked on each result, but the lever from the signal analysis works on the whole query.
+A correct memory can score below the first result of its query, so a gate on single results rejected correct memories.
+
+The first holdout part was seen once, in round 1, and was not used again. `TestEvalSet` now accepts only `dev` and `holdout2`.
+Round 2 added the part `holdout2` (19 answered and 14 unanswered queries) in commit `7da6340`, before the first live run of the round.
+
+#### Joint measurement (live run 1 of 10)
+
+Test: `TestEvalGate`. Command: `GRAPHANN_EVALGATE=1 GRAPHANN_URL=http://127.0.0.1:38899 go test -run '^TestEvalGate$' -count=1 -v .`
+Each of the 30 dev queries and the 32 queries of `TestEvalRetrieval` got one search with rerank on, no floor and the per-document collapse.
+A query scores its best dense score and its best rerank score. The 46 answered queries (18 dev, 28 in the 32-query set) must all pass.
+Of the 16 unanswered queries, 12 are dev queries and 4 belong to the 32-query set.
+
+| rule | dev junk | 32-set junk | answered rejected |
+|------|----------|-------------|-------------------|
+| dense only, 0.7701 or more | 10 of 12 | 1 of 4 | 0 |
+| rerank only, -7.5737 or more | 8 of 12 | 0 of 4 | 0 |
+| dense 0.7701 or more AND rerank -7.5737 or more | 7 of 12 | 0 of 4 | 0 |
+| best OR rule (the test prints dense 0.8075 or rerank -7.1517) | 7 of 12 | 0 of 4 | 0 |
+
+The best constrained rule passes 7 of 12 unanswered dev queries. That is a junk of 0.583. The target is 0.25.
+The seven queries are `q29`, `q31`, `q32`, `q33`, `q34`, `q45` and `q48`.
+
+Answered queries of the 32-query set bind the thresholds:
+
+- Dense 0.7701: query `g11`. The next answered queries are `g13` at 0.7837 and `g09` at 0.7855.
+- Rerank -7.5737: query `g04`. The next ones are `g17` at -7.1517 and `g11` at -7.0426.
+- The nearest rejected unanswered values are 0.7644 (dev `q35`) and -7.6746 (dev `q30`).
+- Midpoints: dense 0.7672, with margin 0.0028 to `g11`; rerank -7.6241, with margin 0.0504 to `g04`.
+
+On the dev part alone, the best rule passes 3 of 12 (dense 0.8055 or more, or rerank -2.6549 or more). It rejects 32-query answers, because those answers score lower.
+The two evaluation sets do not share one score scale for answered queries. Thus no single query rule reaches the target on both.
+
+Decision: step 1 gave a junk above 0.25, so round 2 implements no gate and records no trial 08.
+
+#### State left for landing
+
+- The per-result gates of round 1 stay where the journal kept them: dense floor 0.75 (trial 05) and rerank floor -8.94 (trial 07).
+- The weak-match label is gone. Measured on dev with the final rule, it marked 14 of 18 answered queries and all 9 passing unanswered queries. The limit was 6 of 18.
+- Recall still shows the dense score of each result and the message for a rejected query.
+- The live canary of `TestEvalSet` stays. It fails on dev today, because junk is 0.750.
+
+The rerank gate of trial 07 costs about 80 ms per recall. It also lost one answered query of the first holdout part in round 1.
+The journal kept it because it lowered junk from 0.9167 to 0.75 and kept the guards on dev and on the 32-query set. Removing it is a design choice for the coordinator.
+
+#### Second holdout (live run 2 of 10, final code, one run)
+
+| config | junk | lost | MRR@5 | R@5 |
+|--------|------|------|-------|-----|
+| `DEFAULT (tools)` | 1.000 | 0 | 0.921 | 0.974 |
+| `RECALL (tools)` | 0.786 | 0 | 0.912 | 0.974 |
+
+Recall returned a result for 11 of 14 unanswered `holdout2` queries (junk 0.786). It lost no answered query.
+Command: `GRAPHANN_EVALSET=1 GRAPHANN_EVALSET_PART=holdout2 GRAPHANN_URL=http://127.0.0.1:38899 go test -run '^TestEvalSet$' -count=1 -v .`
+No code or constant changed after this run.
+
+#### Time cost of the rerank search (`holdout2` run, 33 queries)
+
+| path | median | maximum |
+|------|--------|---------|
+| recall with the rerank request | 92.2 ms | 139.7 ms |
+| recall without it (dense floor only, warm) | 0.9 ms | 1.2 ms |
+| first dense pass (`default-tools`, cold) | 19.7 ms | 49.8 ms |
+
+The server caches repeated queries, so the second row is a warm repeat. The rerank request adds about 90 ms. This cost was not optimised.
+
+#### What stays unsolved
+
+- Nine of 12 unanswered dev queries and 11 of 14 unanswered `holdout2` queries still return a result.
+- A rule on the query does not help on these two sets. The answered queries with the lowest scores sit at or below the scores of most unanswered ones.
+- An answered query scores a dense 0.7701 and a rerank -7.5737 at the lowest. Unanswered dev queries reach 0.8433 and -0.3701.
+- The rerank order gave the best MRR@5 in the `holdout2` run (0.974 against 0.921). Trial 09 (order by rerank score) did not run, because no gate exists to build on.
