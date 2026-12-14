@@ -1,4 +1,4 @@
-module github.com/lukaszraczylo/graphann-mcp
+module github.com/graphann/graphann-mcp
 
 go 1.27.5
 
