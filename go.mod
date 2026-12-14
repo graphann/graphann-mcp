@@ -1,6 +1,6 @@
 module github.com/lukaszraczylo/graphann-mcp
 
-go 1.26.0
+go 1.27.5
 
 require (
 	github.com/graphann/graphann-client-go v0.13.0
