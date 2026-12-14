@@ -255,6 +255,7 @@ const (
 	evalSetEnv         = "GRAPHANN_EVALSET"
 	evalSetPartEnv     = "GRAPHANN_EVALSET_PART"
 	evalSetStoreEnv    = "GRAPHANN_EVALSET_STORE"
+	evalSetReplaceEnv  = "GRAPHANN_EVALSET_REPLACE"
 	storePrefix        = "prefix"
 	storeMetadata      = "metadata"
 	partAll            = "all"
@@ -702,6 +703,47 @@ func evalStoreMetadata(v string) (bool, error) {
 	return false, fmt.Errorf("%s=%q: want %s or %s", evalSetStoreEnv, v, storePrefix, storeMetadata)
 }
 
+// evalReplace maps the value of GRAPHANN_EVALSET_REPLACE to the switch that stores the newer
+// memory of each superseded pair with replaces.
+func evalReplace(v string) (bool, error) {
+	switch v {
+	case "", "0":
+		return false, nil
+	case "1":
+		return true, nil
+	}
+	return false, fmt.Errorf("%s=%q: want 0 or 1", evalSetReplaceEnv, v)
+}
+
+// docIDOf returns the document id of the memory with this text. The ids of retired records change,
+// so they are read from the index instead of counted.
+func docIDOf(ctx context.Context, m *Memory, text string) (int, error) {
+	hits, err := m.Query(ctx, text, 1, queryOpts{Collapse: true})
+	if err != nil || len(hits) == 0 || !hits[0].HasDoc {
+		return 0, fmt.Errorf("no document found for the memory text (err %v)", err)
+	}
+	doc, err := m.Get(ctx, hits[0].DocID)
+	if err != nil || !strings.Contains(doc.Text, text[:min(len(text), idCheckLen)]) {
+		return 0, fmt.Errorf("document %d does not hold the memory (err %v)", hits[0].DocID, err)
+	}
+	return hits[0].DocID, nil
+}
+
+// markerLine reports how many retired memories show the replaced marker on a search hit.
+func markerLine(ctx context.Context, part, format string, mems map[string]*Memory, retired []setMemory) (string, error) {
+	seen := 0
+	for _, sm := range retired {
+		hits, err := mems[sm.project].Query(ctx, sm.args.Text, 1, queryOpts{Collapse: true})
+		if err != nil {
+			return "", fmt.Errorf("marker query %s: %w", sm.key, err)
+		}
+		if len(hits) == 1 && hits[0].Replaced != nil {
+			seen++
+		}
+	}
+	return fmt.Sprintf("EVALSET %s store=%s replaced-marker-on-hit retired=%d seen=%d", part, format, len(retired), seen), nil
+}
+
 // scoreStats returns the count, minimum, mean and maximum of xs.
 func scoreStats(xs []float64) (n int, lo, mean, hi float64) {
 	if len(xs) == 0 {
@@ -744,6 +786,10 @@ func TestEvalSet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	replace, err := evalReplace(os.Getenv(evalSetReplaceEnv))
+	if err != nil {
+		t.Fatal(err)
+	}
 	qs := queriesForPart(part)
 	ctx, cancel := context.WithTimeout(context.Background(), evalSetTimeout)
 	t.Cleanup(cancel)
@@ -768,12 +814,38 @@ func TestEvalSet(t *testing.T) {
 
 	// Document ids are issued in store order per index; the Get check below proves the mapping.
 	keyOf := map[string]map[int]string{projectPay: {}, projectApp: {}}
+	// With replace on, a retire gives the older memory a new document id, so the ids are read back.
+	pairs := supersededPairs()
+	byKey := map[string]setMemory{}
 	for _, sm := range evalSetMemories {
-		res, err := mems[sm.project].Store(ctx, sm.args)
+		byKey[sm.key] = sm
+	}
+	var retired []setMemory
+	for _, sm := range evalSetMemories {
+		args := sm.args
+		if older, ok := pairs[sm.key]; ok && replace {
+			id, err := docIDOf(ctx, mems[sm.project], byKey[older].args.Text)
+			if err != nil {
+				t.Fatalf("find %s to replace: %v", older, err)
+			}
+			args.Replaces = &id
+			retired = append(retired, byKey[older])
+		}
+		res, err := mems[sm.project].Store(ctx, args)
 		if err != nil || res.Duplicate != nil {
 			t.Fatalf("store %s: duplicate=%v err=%v", sm.key, res.Duplicate != nil, err)
 		}
 		keyOf[sm.project][len(keyOf[sm.project])] = sm.key
+	}
+	if replace {
+		keyOf = map[string]map[int]string{projectPay: {}, projectApp: {}}
+		for _, sm := range evalSetMemories {
+			id, err := docIDOf(ctx, mems[sm.project], sm.args.Text)
+			if err != nil {
+				t.Fatalf("find %s: %v", sm.key, err)
+			}
+			keyOf[sm.project][id] = sm.key
+		}
 	}
 	for _, sm := range evalSetMemories {
 		for id, key := range keyOf[sm.project] {
@@ -787,7 +859,14 @@ func TestEvalSet(t *testing.T) {
 		}
 	}
 
-	fmt.Printf("EVALSET %s store-format %s\n", part, format)
+	fmt.Printf("EVALSET %s store-format %s replace=%t\n", part, format, replace)
+	if replace {
+		line, err := markerLine(ctx, part, format, mems, retired)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Println(line)
+	}
 	dupLine, err := exactDuplicateLine(ctx, part, format, mems, keyOf)
 	if err != nil {
 		t.Fatal(err)

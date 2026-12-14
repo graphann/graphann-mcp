@@ -500,3 +500,56 @@ In the `metadata` run, recall returned no result for `q03`. Query `q55` is misse
 Clean text does not change the gap between the two groups: the lowest answered top score stays below the highest unanswered one, by 0.0393 with the prefix and by 0.0384 without it.
 The difference of 0.0009 is far inside the noise that one run per format can show, so the data does not support a different floor for clean text.
 The mean score of an exact duplicate rises by 0.005, so the dedup threshold of 0.75 keeps its margin.
+
+## Replaced memories (GRAPH-404, 2026-12-14)
+
+Ticket: GRAPH-404. `memory_store` takes `replaces`, the document id of an outdated memory. The old memory stays in the index with the metadata keys `superseded_by` and `superseded_at`. `memory_recall` leaves a marked memory out. This section measures the effect on the evaluation set. It tunes nothing.
+
+### Command
+
+```
+GRAPHANN_EVALSET=1 GRAPHANN_EVALSET_PART=dev GRAPHANN_EVALSET_STORE=prefix|metadata GRAPHANN_EVALSET_REPLACE=0|1 GRAPHANN_URL=http://127.0.0.1:38899 go test -run 'TestEvalSet$' -count=1 -v .
+```
+
+With `GRAPHANN_EVALSET_REPLACE=1`, the corpus stores the older memory of each of the 6 superseded pairs first. It then stores the newer memory with `replaces` set to the document id of the older one. The test reads that id from the index, because a retire gives the older memory a new document id.
+Three runs on the `dev` part, each with its own throwaway tenant. The test confirmed that each tenant was gone.
+
+| run | switches | tenant |
+|-----|----------|--------|
+| 1 | `prefix`, replace off | `t_eval-1797251306135072000` |
+| 2 | `prefix`, replace on | `t_eval-1797251313346548000` |
+| 3 | `metadata`, replace on | `t_eval-1797251326909085000` |
+
+The run went through the loopback forwarder. Client: `graphann-client-go` v0.13.0. Each configuration ran once, so the noise floor is not measured.
+
+### Result
+
+The `superseded` class has 3 pairs in the `dev` part, so each share is 0, 1/3, 2/3 or 1, and the numbers are small.
+The table uses the recall configuration, which the tool `memory_recall` runs. "Newer first" is the share of pairs where the newer memory ranks first. "Older returned" is the share where the older memory is in the result.
+The `metadata` before-value comes from the GRAPH-403 run of 2026-12-14, which used the same corpus and no replace.
+
+| measure | prefix, before | prefix, after | metadata, before | metadata, after |
+|---------|----------------|---------------|------------------|-----------------|
+| superseded: newer first | 1.000 | 1.000 | 1.000 | 1.000 |
+| superseded: older returned | 1.000 | 0.000 | 1.000 | 0.000 |
+| whole dev part: junk | 0.750 | 0.750 | 0.750 | 0.750 |
+| whole dev part: lost answers | 0 | 0 | 1 | 1 |
+| whole dev part: MRR@5 | 0.8009 | 0.8102 | 0.7824 | 0.7917 |
+
+The lost answer of the `metadata` columns is `q03`, which GRAPH-403 already recorded. Replace does not cause it.
+The live check (junk at most 0.80, no lost answer) held in run 2. It applies to the `prefix` format only.
+The configuration `DEFAULT (tools)`, which stands for `memory_search`, still returns the older memory in all three pairs, as intended.
+
+### Marker on the live server
+
+After the corpus was stored, the test searched for the text of each of the 6 retired memories and checked the marker on the top hit.
+
+| storage format of the older memory | retired | marker on the search hit |
+|------------------------------------|---------|--------------------------|
+| prefix (`mem_` id, rewritten as a marked copy under a `mem2_` id) | 6 | 6 |
+| metadata (`mem2_` id, upserted in place) | 6 | 6 |
+
+### Reading
+
+Replace removes the older memory from recall in all 3 dev pairs and costs no answer: junk and lost answers stay the same, and MRR@5 rises by 0.009 because a replaced memory no longer takes a rank.
+The newer memory already ranked first in all 3 dev pairs, so the data does not show that replace helps ranking. The holdout pairs, where the newer memory ranked first in 1 of 3, were not run.

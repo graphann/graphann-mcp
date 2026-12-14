@@ -294,6 +294,17 @@ const (
 
 var dateRe = regexp.MustCompile(`\d{4}-\d{2}-\d{2}`)
 
+// supersededPairs maps the key of each newer memory to the key of the older one it replaces.
+func supersededPairs() map[string]string {
+	out := map[string]string{}
+	for _, q := range evalSetQueries {
+		if q.class == classSuperseded {
+			out[q.want[0]] = q.older
+		}
+	}
+	return out
+}
+
 func memoryIndex(t *testing.T) map[string]setMemory {
 	t.Helper()
 	idx := map[string]setMemory{}
@@ -617,5 +628,35 @@ func TestEvalSetOutputLines(t *testing.T) {
 	rl := gapLines(partDev, "rerank", "gap-rerank", qs, outs, true, []float64{0})
 	if !strings.Contains(strings.Join(rl, "\n"), "missing=1") {
 		t.Errorf("a query without rerank score must count as missing: %v", rl)
+	}
+}
+
+func TestSupersededPairs(t *testing.T) {
+	pairs := supersededPairs()
+	if len(pairs) != 6 {
+		t.Fatalf("pairs = %d, want 6 (3 dev, 3 holdout)", len(pairs))
+	}
+	pos := map[string]int{}
+	for i, m := range evalSetMemories {
+		pos[m.key] = i
+	}
+	for newer, older := range pairs {
+		if _, ok := pos[older]; !ok {
+			t.Errorf("older memory %q of %q is not in the corpus", older, newer)
+		}
+		if pos[older] >= pos[newer] {
+			t.Errorf("older memory %q must be stored before %q", older, newer)
+		}
+	}
+}
+
+func TestEvalReplaceEnv(t *testing.T) {
+	for in, want := range map[string]bool{"": false, "0": false, "1": true} {
+		if got, err := evalReplace(in); err != nil || got != want {
+			t.Errorf("evalReplace(%q) = %v, %v, want %v", in, got, err, want)
+		}
+	}
+	if _, err := evalReplace("yes"); err == nil {
+		t.Error("evalReplace(yes): want an error")
 	}
 }
