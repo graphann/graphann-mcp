@@ -16,6 +16,7 @@ Each project gets its own index. Each user gets their own tenant. Both are creat
 - [Configuration](#configuration)
 - [How tenant and index are chosen](#how-tenant-and-index-are-chosen)
 - [Tools](#tools)
+- [Shared memory](#shared-memory)
 - [How storage and retrieval behave](#how-storage-and-retrieval-behave)
 - [Verify the setup](#verify-the-setup)
 - [Develop and test](#develop-and-test)
@@ -206,7 +207,7 @@ Do nothing. The default index follows the git repository, so each repository has
 | Tool | Purpose |
 |------|---------|
 | `memory_store` | Call when you learn a durable fact. Saves one memory. |
-| `memory_recall` | Call at the start of a task. Returns the matches for the task above its score floor, best match first, with the score of each. |
+| `memory_recall` | Call at the start of a task. Returns the matches for the task above its score floor, best match first, with the score of each. It also reads the shared memory, when one exists. |
 | `memory_search` | Call for a specific question during the work. Returns ranked results with scores and ids. |
 | `memory_list_recent` | Lists the newest memories. |
 | `memory_forget` | Call only when the user asks or a memory is proven wrong. Deletes a memory by id. A query only lists candidates. |
@@ -360,6 +361,28 @@ A delete is permanent and cannot be undone. Only a call with `id` deletes. An un
 A call with `query` deletes nothing. It returns at most 5 matches, each with its id, scope, date, kind and text, and says that nothing was deleted. Call `memory_forget` again with the `id` of the memory to delete. The list holds only matches that score at least 0.35.
 
 Releases up to v0.2.37 deleted the top match of a query when its score was high. A similarity score no longer selects what the server deletes.
+
+## Shared memory
+
+Each project has its own index, and a rule that holds for every project would otherwise have to be stored again in each one. The shared memory is one extra index for each tenant, so for each user. It holds facts that hold for every project of the user, such as a general preference or a tool convention.
+
+- **The agent decides.** The server never picks the shared scope. A memory goes there only when the agent calls `memory_store` with `scope: shared`. The agent also decides what counts as shared: the server cannot tell a general rule from a fact about one project. The server instructions tell the agent to use it only for a fact that holds for every project, and never for a secret.
+- **Reserved index.** The shared index has the id `i_graphann_shared_<tenant>`. The name `graphann_shared` holds an underscore. The slug rule of this server never produces one, so no project index that the server derives can equal it, and the GraphANN server accepts it. An explicit `-index` value that starts with `graphann_shared` stops the start with a message that names the reason.
+- **Created at the first shared store.** The server does not create the index at start. A process learns at start whether it exists: from the index listing of a git identity, or with one lookup. A second process that runs at the same time sees a shared index that another process created only after it restarts. Until then its recall reads the project index only.
+- **Document ids are per index.** `#3` can exist in the project and in the shared index. Each result line shows `scope:project` or `scope:shared`. A tool that takes an id takes `scope` too: `memory_get`, `memory_forget` and `memory_related`, and `replaces` of `memory_store` refers to a memory of the scope of the store. A cut marker of a shared result reads `memory_get id=<n> scope=shared`. The default scope is `project`. Any other value than `project` or `shared` is an error.
+
+| Tool | Scope argument |
+|------|----------------|
+| `memory_store` | `project` (default) or `shared` |
+| `memory_get`, `memory_related`, `memory_forget` | `project` (default) or `shared`: the index of the id |
+| `memory_list_recent` | `project` (default) or `shared` |
+| `memory_search` | `project` (default), `shared` or `all` |
+| `memory_recall` | none: it reads the project index and, if the shared index exists, the shared index |
+
+- **Recall.** With a shared index, recall makes two searches at the same time, merges the results by score, applies the floor and the replaced filter to each, and returns at most `k`. Without a shared index it makes the one search that it always made. A project memory and a shared memory that state the same thing show once, as the project memory with `also-shared:#<id>`. If the search of the shared index fails, recall returns the project results and one line that says the shared memory could not be read.
+- **Output.** A block that holds a shared result says in its header: "A shared memory was stored from a different project. It can be wrong for this project." Shared results stay inside the data block like all stored text.
+- **Forget.** The server deletes a shared memory only with `scope: shared` and an `id`. A query with `scope: shared` lists candidates and deletes nothing. The reply and the tool description warn that every project of the user loses a deleted shared memory.
+- **Cost.** A shared memory that scores above the floor is returned beside the project results, even for a query that the project cannot answer. In the evaluation run, 8 of 118 recall results of project queries were shared memories (`experiments.md`, "Shared memory").
 
 ## How storage and retrieval behave
 

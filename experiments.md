@@ -627,3 +627,35 @@ Confirming run (tenant `t_eval-1797252907812840000`): at a dense floor of 0.78, 
 
 The numbers are small: the dev part has 12 unanswered and 18 answered queries, and each configuration ran a few times.
 Recall without the rerank request is also faster: the dense search takes the median of 18.9 ms of the `DEFAULT (tools)` row, against 73.9 ms for a recall with the rerank request.
+
+## Shared memory (GRAPH-402, 2026-12-14)
+
+Ticket: GRAPH-402. `memory_store` takes `scope: shared`, and recall also reads one shared index per tenant. This section records the measurement. It tunes nothing.
+
+### Command
+
+```
+GRAPHANN_EVALSET=1 GRAPHANN_EVALSET_PART=dev GRAPHANN_EVALSET_SHARED=0|1 GRAPHANN_URL=http://127.0.0.1:38899 go test -run 'TestEvalSet$' -count=1 -v .
+```
+
+With the switch on, the test stores 6 invented rules in the shared index of the evaluation tenant. They are general preferences and tool conventions, not about `pay` or `app`. It then restarts both project memories, as a new process would, so they find the shared index. Each project asks the 6 shared queries with recall. The existing dev queries stay as they were.
+Two runs, one tenant each, both confirmed deleted: `t_eval-1797252493660034000` (no shared index) and `t_eval-1797252499802352000` (shared index). Both ran under the floors of GRAPH-417 (dense 0.75, rerank -8.94). No live run was left to repeat the shared run under the floors of GRAPH-425.
+
+### Result
+
+| measure | no shared index | shared index |
+|---------|-----------------|--------------|
+| shared queries from `pay`: recall@5, MRR@5 | n/a | 1.000, 1.000 |
+| shared queries from `app`: recall@5, MRR@5 | n/a | 1.000, 0.806 |
+| project queries: junk | 0.750 | 0.750 |
+| project queries: lost answers | 0 | 1 (`q03`) |
+| project queries: MRR@5 | 0.8009 | 0.7824 |
+| results of project queries that are shared memories | 0 | 8 of 118 results, in 7 of 30 queries |
+| median time of a recall | 73.9 ms (1 search) | 79.4 ms (2 searches, at the same time) |
+
+The live check failed in the shared run because of the lost `q03`. That answer sat 0.008 above the rerank floor, and this is the floor defect of GRAPH-425. The shared index does not remove `q03`: recall keeps the project results and adds the shared ones. The recall times include the rerank request, which GRAPH-425 removed.
+The numbers are small: 6 shared queries, 30 dev queries, one run each.
+
+### Known cost of a shared index
+
+A shared memory competes with the project memories for the same result slots. In the shared run 8 of 118 recall results were shared memories, in 7 of the 30 dev queries. Three of those queries have no answer in the project index: `q34` (no-answer) returned `shared-secret`, and `q45` and `q47` (cross-project) returned `shared-small` and `shared-checks`. A shared memory that scores above the floor is returned even when the project has no answer, so the junk rate of those queries does not fall. The server keeps the merge by score and does not hide the shared results. The header of each such block says that a shared memory can be wrong for this project.
