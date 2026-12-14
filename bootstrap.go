@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"sync"
-	"unicode/utf8"
 
 	graphann "github.com/graphann/graphann-client-go"
 )
@@ -265,13 +264,4 @@ func lookupIndex(ctx context.Context, api graphAPI, tenantID, slug string) (stri
 	default:
 		return "", false, fmt.Errorf("lookup index %q: %w", "i_"+slug, err)
 	}
-}
-
-// truncate trims s to at most n runes, appending "..." when shortened.
-func truncate(s string, n int) string {
-	if utf8.RuneCountInString(s) <= n {
-		return s
-	}
-	r := []rune(s)
-	return string(r[:n]) + "..."
 }

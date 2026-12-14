@@ -257,15 +257,6 @@ func TestListRecentSkipsDeleted(t *testing.T) {
 	}
 }
 
-func TestTruncateRuneSafe(t *testing.T) {
-	if got := truncate("héllo wörld", 5); got != "héllo..." {
-		t.Errorf("got %q", got)
-	}
-	if got := truncate("short", 10); got != "short" {
-		t.Errorf("got %q", got)
-	}
-}
-
 func TestClampK(t *testing.T) {
 	for _, c := range []struct{ k, def, max, want int }{{0, 5, 20, 5}, {-1, 5, 20, 5}, {7, 5, 20, 7}, {99, 5, 20, 20}} {
 		if got := clampK(c.k, c.def, c.max); got != c.want {
