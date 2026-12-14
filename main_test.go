@@ -37,19 +37,19 @@ func TestVersionLine(t *testing.T) {
 func TestRecallConfigFromEnv(t *testing.T) {
 	def := defaultRecallConfig()
 	tests := []struct {
-		name    string
 		env     map[string]string
+		name    string
 		want    recallConfig
 		wantErr bool
 	}{
-		{"unset keeps the built-in values", nil, def, false},
-		{"blank is unset", map[string]string{recallMinScoreEnv: "  ", recallMinRerankEnv: ""}, def, false},
-		{"both set", map[string]string{recallMinScoreEnv: "0.9", recallMinRerankEnv: "-3.5"}, recallConfig{MinScore: 0.9, MinRerank: -3.5}, false},
-		{"only the score set", map[string]string{recallMinScoreEnv: " 0.5 "}, recallConfig{MinScore: 0.5, MinRerank: def.MinRerank}, false},
-		{"zero is a value", map[string]string{recallMinRerankEnv: "0"}, recallConfig{MinScore: def.MinScore, MinRerank: 0}, false},
-		{"text is an error", map[string]string{recallMinScoreEnv: "high"}, recallConfig{}, true},
-		{"nan is an error", map[string]string{recallMinRerankEnv: "NaN"}, recallConfig{}, true},
-		{"infinity is an error", map[string]string{recallMinScoreEnv: "+Inf"}, recallConfig{}, true},
+		{nil, "unset keeps the built-in values", def, false},
+		{map[string]string{recallMinScoreEnv: "  ", recallMinRerankEnv: ""}, "blank is unset", def, false},
+		{map[string]string{recallMinScoreEnv: "0.9", recallMinRerankEnv: "-3.5"}, "both set", recallConfig{MinScore: 0.9, MinRerank: -3.5}, false},
+		{map[string]string{recallMinScoreEnv: " 0.5 "}, "only the score set", recallConfig{MinScore: 0.5, MinRerank: def.MinRerank}, false},
+		{map[string]string{recallMinRerankEnv: "0"}, "zero is a value", recallConfig{MinScore: def.MinScore, MinRerank: 0}, false},
+		{map[string]string{recallMinScoreEnv: "high"}, "text is an error", recallConfig{}, true},
+		{map[string]string{recallMinRerankEnv: "NaN"}, "nan is an error", recallConfig{}, true},
+		{map[string]string{recallMinScoreEnv: "+Inf"}, "infinity is an error", recallConfig{}, true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
