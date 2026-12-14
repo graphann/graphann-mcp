@@ -128,7 +128,7 @@ Every setting has a command-line flag and an environment variable. A flag overri
 |------|----------------------|---------|---------|
 | `-url` | `GRAPHANN_URL` | `http://10.0.1.21:38888` | Base URL of the GraphANN server. |
 | `-tenant` | `GRAPHANN_TENANT` | `<user>-claude` | Tenant name. See the next section. |
-| `-index` | `GRAPHANN_INDEX` | Project directory name | Index name. See the next section. |
+| `-index` | `GRAPHANN_INDEX` | Git repository identity | Index name. See the next section. |
 | `-version` | none | off | Print the version and exit. A release binary prints its tag. A local build prints `dev`. |
 
 Log lines go to stderr. Stdout carries only the MCP protocol, so do not redirect stdout when you run the server by hand.
@@ -148,13 +148,17 @@ Names are converted to a safe identifier ("slug"). The slug is lower case, uses 
 3. The current operating system user, followed by `-claude`.
 4. `default-claude`.
 
-**Index** is the first of these that is set:
+**Index** is the first of these that applies:
 
 1. The `-index` flag or `GRAPHANN_INDEX`.
-2. The base name of `$CLAUDE_PROJECT_DIR`.
-3. The base name of `$PWD`.
-4. The base name of the working directory.
+2. The legacy index. The legacy name is the slug of the directory name of the main git worktree. If your tenant already has an index with this name, the server uses it. Memories that release 0.2.37 and earlier stored from the main checkout stay in use.
+3. The repository identity. If the repository has a remote `origin`, the name is the repository name, then `-`, then 8 hex characters of a hash of `host/owner/repo`. The server removes the scheme, the user name and password, the port and the `.git` suffix before it hashes. The same remote written as `git@host:owner/repo` or `https://host/owner/repo` gives one identity. If the repository has no remote, the hash covers the path of the git common directory.
+4. If the directory is not a git repository, or `git` is missing or fails: the base name of `$CLAUDE_PROJECT_DIR`, then of `$PWD`, then of the working directory.
 5. `default`.
+
+A git worktree and every subdirectory give the same name as the main checkout. For a bare repository, the name is the directory name without `.git`. Two clones of one repository with the same remote share one memory. Two clones without a remote have separate memories.
+
+The startup log line `bootstrap ok: tenant=... index=... resolution=...` shows how the server selected the index. The word is `env`, `legacy`, `git-remote`, `git-local` or `directory`. The log never shows the remote URL.
 
 On the server, the tenant ID is `t_<tenant>` and the index ID is `i_<index>`.
 
@@ -178,7 +182,7 @@ Set `GRAPHANN_INDEX` to the same value for each project:
 
 ### Separate memory per project
 
-Do nothing. The default index follows the project directory name. Two directories with the same base name share one index, so set `GRAPHANN_INDEX` if that is not what you want.
+Do nothing. The default index follows the git repository, so each repository has its own memory and all its worktrees share it. One limit remains: two projects with the same directory name that already share an index from release 0.2.37 or earlier keep that index. Set `GRAPHANN_INDEX` in one of them to separate them.
 
 ## Tools
 
@@ -356,4 +360,4 @@ Set `GRAPHANN_URL` to test against a different server. The evaluation leaves its
 | `memory_recall` returns nothing for a memory you stored. | The match scored below 0.35. Use `memory_search` to see the score, and rephrase the query. |
 | `memory_forget` lists candidates and deletes nothing. | A query never deletes. Call it again with the `id` from the list. |
 | `memory_store` reports "Skipped". | An equivalent memory exists. The message shows its id. |
-| Memory is missing after you move a project. | The index follows the directory name. Set `GRAPHANN_INDEX` to the old name. |
+| Memory is missing after you move or rename a project. | A repository with a remote `origin` keeps its index. Without a remote, the index follows the path of the repository. Set `GRAPHANN_INDEX` to the old index name; the startup log of the old location shows it. |
