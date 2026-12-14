@@ -249,10 +249,14 @@ type ForgetResult struct {
 }
 
 // Forget deletes the memory with document id id. A query never deletes: it returns the
-// candidates, so a similarity score cannot choose what is destroyed.
+// candidates, so a similarity score cannot choose what is destroyed. Both together is an error.
 func (m *Memory) Forget(ctx context.Context, q string, id *int) (ForgetResult, error) {
 	if id == nil && q == "" {
 		return ForgetResult{}, errors.New("query or id is required")
+	}
+	// Models often fill an optional integer with 0, so a delete needs an id that stands alone.
+	if id != nil && q != "" {
+		return ForgetResult{}, errors.New("pass id or query, not both")
 	}
 	if err := m.Ensure(ctx); err != nil {
 		return ForgetResult{}, fmt.Errorf("bootstrap: %w", err)

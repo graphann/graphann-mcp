@@ -289,10 +289,10 @@ Get returns the full text of one memory, never cut, in the same data block. An u
 
 | Argument | Type | Required | Meaning |
 |----------|------|----------|---------|
-| `id` | integer | one of the two | The document id. Deletes exactly that memory. It takes precedence over `query`. |
+| `id` | integer | one of the two | The document id. Deletes exactly that memory. |
 | `query` | string | one of the two | A description of the memory. Lists candidates and deletes nothing. |
 
-A delete is permanent and cannot be undone. Only a call with `id` deletes. An unknown `id` returns an error.
+A delete is permanent and cannot be undone. Only a call with `id` deletes. An unknown `id` returns an error. A call with both `id` and `query` is an error (`pass id or query, not both`) and deletes nothing. A call with only `id: 0` deletes document 0, because ids start at 0.
 
 A call with `query` deletes nothing. It returns at most 5 matches, each with its id, scope, date, kind and text, and says that nothing was deleted. Call `memory_forget` again with the `id` of the memory to delete. The list holds only matches that score at least 0.35.
 

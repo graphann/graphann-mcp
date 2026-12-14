@@ -119,8 +119,8 @@ func registerRecall(server *mcp.Server, mem *Memory, f *formatter) {
 
 // ForgetArgs is the schema for the memory_forget tool.
 type ForgetArgs struct {
-	ID    *int   `json:"id,omitempty" jsonschema:"document id of the memory to delete (the #N shown by memory_search, memory_recall and memory_list_recent). The only way to delete; takes precedence over query."`
-	Query string `json:"query,omitempty" jsonschema:"natural-language description of the memory to forget. Deletes nothing: lists candidate memories with their ids. Call again with id to delete one."`
+	ID    *int   `json:"id,omitempty" jsonschema:"document id of the memory to delete (the #N shown by memory_search, memory_recall and memory_list_recent). The only way to delete. Pass id or query, not both."`
+	Query string `json:"query,omitempty" jsonschema:"natural-language description of the memory to forget. Deletes nothing: lists candidate memories with their ids. Call again with id to delete one. Pass id or query, not both."`
 }
 
 func registerForget(server *mcp.Server, mem *Memory, f *formatter) {
@@ -129,7 +129,8 @@ func registerForget(server *mcp.Server, mem *Memory, f *formatter) {
 		Description: "Call this only when the user asks you to forget something, or when a memory is proven wrong. " +
 			"A delete is permanent and cannot be undone. " +
 			"Pass id to delete that memory. " +
-			"Pass query to list candidate memories without deleting anything.",
+			"Pass query to list candidate memories without deleting anything. " +
+			"Pass id or query, not both: a call with both fails and deletes nothing.",
 		Annotations: writeAnnotations(true),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args ForgetArgs) (*mcp.CallToolResult, any, error) {
 		q := strings.TrimSpace(args.Query)

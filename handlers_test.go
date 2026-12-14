@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -529,16 +530,29 @@ func TestMemoryForget(t *testing.T) {
 			contains: []string{"Forgot memory #0"},
 		},
 		{
-			name: "id takes precedence over query",
+			name: "id and query together is a tool error and deletes nothing",
 			seed: func(f *fakeAPI) {
 				seedScored(f, memoryIDPrefix+"a", tabsText, scoreHigh)
 				seedDoc(f, memoryIDPrefix+"b", pgText)
 			},
-			args:     map[string]any{"id": 1, "query": tabsText},
-			contains: []string{"Forgot memory #1"},
+			args:        map[string]any{"id": 1, "query": tabsText},
+			wantToolErr: true,
+			contains:    []string{"pass id or query, not both"},
 			check: func(t *testing.T, f *fakeAPI) {
-				if f.docs[0].deleted || !f.docs[1].deleted {
-					t.Errorf("deleted = [%v %v], want [false true]", f.docs[0].deleted, f.docs[1].deleted)
+				if liveDocs(f) != 2 {
+					t.Errorf("live docs = %d, want 2", liveDocs(f))
+				}
+			},
+		},
+		{
+			name:        "id zero filled in beside a query deletes nothing",
+			seed:        func(f *fakeAPI) { seedDoc(f, memoryIDPrefix+"a", "the oldest memory") },
+			args:        map[string]any{"query": "old db choice", "id": 0},
+			wantToolErr: true,
+			contains:    []string{"pass id or query, not both"},
+			check: func(t *testing.T, f *fakeAPI) {
+				if liveDocs(f) != 1 {
+					t.Errorf("live docs = %d, want 1", liveDocs(f))
 				}
 			},
 		},
@@ -995,5 +1009,30 @@ func TestToolOutputsAreOneDataBlock(t *testing.T) {
 				t.Errorf("block reused the nonce found in the text\n%s", text)
 			}
 		})
+	}
+}
+
+func TestForgetSchemaSaysNotBoth(t *testing.T) {
+	h := newHarness(t, nil)
+	res, err := h.cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	for _, tool := range res.Tools {
+		if tool.Name != toolForget {
+			continue
+		}
+		schema, err := json.Marshal(tool.InputSchema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for label, text := range map[string]string{"description": tool.Description, "schema": string(schema)} {
+			if !strings.Contains(text, "not both") {
+				t.Errorf("%s does not say that id and query are exclusive: %q", label, text)
+			}
+		}
+		if strings.Contains(string(schema), "takes precedence") {
+			t.Errorf("schema still says id takes precedence: %s", schema)
+		}
 	}
 }
