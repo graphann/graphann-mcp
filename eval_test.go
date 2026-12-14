@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strings"
 	"testing"
+	"text/tabwriter"
 	"time"
 
 	graphann "github.com/graphann/graphann-client-go"
@@ -239,4 +241,543 @@ func evalRetry() graphann.RetryPolicy {
 	p.MaxAttempts = 8
 	p.MaxBackoff = 5 * time.Second
 	return p
+}
+
+// Evaluation set v2. Runs only with GRAPHANN_EVALSET=1. It measures; it never tunes.
+
+const (
+	evalSetEnv         = "GRAPHANN_EVALSET"
+	evalSetPartEnv     = "GRAPHANN_EVALSET_PART"
+	partAll            = "all"
+	evalSetK           = 5
+	evalSetTimeout     = 10 * time.Minute
+	evalSetIndexPrefix = "evalset-"
+	// idCheckLen is how many leading characters of a memory the id mapping check compares.
+	idCheckLen = 40
+	// The dense floors are the candidates of the next ticket. The rerank scale is roughly
+	// -10 to 10, so it gets its own grid.
+	denseFloorLow, denseFloorHigh, denseFloorStep    = 0.30, 0.95, 0.05
+	rerankFloorLow, rerankFloorHigh, rerankFloorStep = -6.0, 6.0, 1.0
+)
+
+var (
+	evalSetClasses = []string{classParaphrase, classSuperseded, classContradicted, classMultiAnswer, classNoAnswer, classCrossProject}
+	evalSetSubs    = []string{subNoAnswerDomain, subNoAnswerShort, subNoAnswerUnrelat}
+)
+
+// setHit is a search hit with the optional rerank score.
+type setHit struct {
+	Hit
+	rerank    float64
+	hasRerank bool
+}
+
+// setOutcome is what one query returned, reduced to memory keys and scores.
+type setOutcome struct {
+	keys      []string
+	top       float64
+	rerank    float64
+	hasRerank bool
+}
+
+// setConfig is a named retrieval configuration. required configurations fail the test.
+type setConfig struct {
+	run      func(ctx context.Context, m *Memory, text string) ([]setHit, error)
+	id, name string
+	required bool
+}
+
+func plainHits(hits []Hit) []setHit {
+	out := make([]setHit, len(hits))
+	for i, h := range hits {
+		out[i] = setHit{Hit: h}
+	}
+	return out
+}
+
+// requestRun builds the request inside the test because queryOpts cannot express rerank or
+// the server-side min_score. It uses the same oversample and per-document grouping as Query.
+func requestRun(mut func(*graphann.SearchRequest)) func(context.Context, *Memory, string) ([]setHit, error) {
+	return func(ctx context.Context, m *Memory, text string) ([]setHit, error) {
+		req := graphann.SearchRequest{Query: text, K: min(evalSetK*oversample, maxFetchK), GroupBy: graphann.SearchGroupByDocument, MaxPerDoc: 1}
+		mut(&req)
+		resp, err := m.Client.Search(ctx, m.TenantID, m.IndexID, req)
+		if err != nil {
+			return nil, err
+		}
+		if resp == nil {
+			return nil, nil
+		}
+		seen := map[int]bool{}
+		var hits []setHit
+		for _, r := range resp.Results {
+			h := setHit{Hit: toHit(r)}
+			if r.RerankScore != nil {
+				h.rerank, h.hasRerank = float64(*r.RerankScore), true
+			}
+			if h.HasDoc {
+				if seen[h.DocID] {
+					continue
+				}
+				seen[h.DocID] = true
+			}
+			hits = append(hits, h)
+		}
+		return hits[:min(len(hits), evalSetK)], nil
+	}
+}
+
+func evalSetConfigs() []setConfig {
+	floor := float32(recallMinScore)
+	return []setConfig{
+		{id: "default-tools", name: "DEFAULT (tools)", required: true, run: func(ctx context.Context, m *Memory, text string) ([]setHit, error) {
+			hits, err := m.Query(ctx, text, evalSetK, defaultQueryOpts)
+			return plainHits(hits), err
+		}},
+		{id: "dense-nofloor", name: "dense, no floor", required: true, run: func(ctx context.Context, m *Memory, text string) ([]setHit, error) {
+			hits, err := m.Query(ctx, text, evalSetK, queryOpts{})
+			return plainHits(hits), err
+		}},
+		{id: "rerank", name: "rerank, no floor", run: requestRun(func(r *graphann.SearchRequest) { r.Rerank = true })},
+		{id: "server-min-score", name: fmt.Sprintf("server min_score %.2f", recallMinScore), run: requestRun(func(r *graphann.SearchRequest) {
+			r.MinScore, r.MinScoreOn = &floor, graphann.MinScoreOnScore
+		})},
+	}
+}
+
+func toOutcome(hits []setHit, keyOf map[int]string) setOutcome {
+	var o setOutcome
+	for _, h := range hits {
+		key := "unmapped"
+		if h.HasDoc {
+			if k, ok := keyOf[h.DocID]; ok {
+				key = k
+			}
+		}
+		o.keys = append(o.keys, key)
+	}
+	if len(hits) > 0 {
+		o.top, o.rerank, o.hasRerank = hits[0].Score, hits[0].rerank, hits[0].hasRerank
+	}
+	return o
+}
+
+func queriesForPart(part string) []setQuery {
+	var out []setQuery
+	for _, q := range evalSetQueries {
+		if part == partAll || q.part == part {
+			out = append(out, q)
+		}
+	}
+	return out
+}
+
+// reportParts lists the parts a run prints. "all" prints dev and holdout apart, then both.
+func reportParts(part string) []string {
+	if part == partAll {
+		return []string{partDev, partHoldout, partAll}
+	}
+	return []string{part}
+}
+
+func rankOf(keys []string, key string) int {
+	for i, k := range keys {
+		if k == key {
+			return i + 1
+		}
+	}
+	return 0
+}
+
+// groupScore holds the metrics of a group of queries. A metric is valid only when the
+// group has queries it applies to (the n* fields).
+type groupScore struct {
+	mrr, recall, junk                     float64
+	newerFirst, olderReturned, olderAbove float64
+	n, nAnswered, nEmpty, nSuperseded     int
+}
+
+func scoreGroup(qs []setQuery, outs []setOutcome) groupScore {
+	g := groupScore{n: len(qs)}
+	var junk, newerFirst, olderReturned, olderAbove int
+	for i, q := range qs {
+		keys := outs[i].keys
+		if len(q.want) == 0 {
+			g.nEmpty++
+			if len(keys) > 0 {
+				junk++
+			}
+			continue
+		}
+		g.nAnswered++
+		first, found := 0, 0
+		for _, w := range q.want {
+			if r := rankOf(keys, w); r > 0 {
+				found++
+				if first == 0 || r < first {
+					first = r
+				}
+			}
+		}
+		if first > 0 {
+			g.mrr += 1 / float64(first)
+		}
+		g.recall += float64(found) / float64(len(q.want))
+		if q.older == "" {
+			continue
+		}
+		g.nSuperseded++
+		newer, older := rankOf(keys, q.want[0]), rankOf(keys, q.older)
+		if newer == 1 {
+			newerFirst++
+		}
+		if older > 0 {
+			olderReturned++
+			if newer == 0 || older < newer {
+				olderAbove++
+			}
+		}
+	}
+	g.mrr, g.recall = ratio(g.mrr, g.nAnswered), ratio(g.recall, g.nAnswered)
+	g.junk = ratio(float64(junk), g.nEmpty)
+	g.newerFirst = ratio(float64(newerFirst), g.nSuperseded)
+	g.olderReturned = ratio(float64(olderReturned), g.nSuperseded)
+	g.olderAbove = ratio(float64(olderAbove), g.nSuperseded)
+	return g
+}
+
+func ratio(sum float64, n int) float64 {
+	if n == 0 {
+		return 0
+	}
+	return sum / float64(n)
+}
+
+func (g groupScore) fields() string {
+	parts := []string{fmt.Sprintf("n=%d", g.n)}
+	if g.nAnswered > 0 {
+		parts = append(parts, fmt.Sprintf("mrr5=%.3f recall5=%.3f", g.mrr, g.recall))
+	}
+	if g.nEmpty > 0 {
+		parts = append(parts, fmt.Sprintf("junk=%.3f", g.junk))
+	}
+	if g.nSuperseded > 0 {
+		parts = append(parts, fmt.Sprintf("newer_first=%.3f older_returned=%.3f older_above_newer=%.3f", g.newerFirst, g.olderReturned, g.olderAbove))
+	}
+	return strings.Join(parts, " ")
+}
+
+type labelled struct {
+	label string
+	qs    []setQuery
+	outs  []setOutcome
+}
+
+// groupsOf splits queries by class, then the no-answer sub-kinds, then all of them.
+func groupsOf(qs []setQuery, outs []setOutcome) []labelled {
+	var gs []labelled
+	add := func(label string, match func(setQuery) bool) {
+		g := labelled{label: label}
+		for i, q := range qs {
+			if match(q) {
+				g.qs, g.outs = append(g.qs, q), append(g.outs, outs[i])
+			}
+		}
+		if len(g.qs) > 0 {
+			gs = append(gs, g)
+		}
+	}
+	for _, c := range evalSetClasses {
+		add(c, func(q setQuery) bool { return q.class == c })
+		if c != classNoAnswer {
+			continue
+		}
+		for _, s := range evalSetSubs {
+			add(c+":"+s, func(q setQuery) bool { return q.class == c && q.sub == s })
+		}
+	}
+	add("overall", func(setQuery) bool { return true })
+	return gs
+}
+
+func scoreLines(part, cfg string, qs []setQuery, outs []setOutcome) []string {
+	var lines []string
+	for _, g := range groupsOf(qs, outs) {
+		lines = append(lines, fmt.Sprintf("EVALSET %s %s %s %s", part, cfg, g.label, scoreGroup(g.qs, g.outs).fields()))
+	}
+	return lines
+}
+
+// gapPoint is the top score of one query. empty marks a query that has no answer.
+type gapPoint struct {
+	top   float64
+	empty bool
+}
+
+type gapRow struct {
+	floor         float64
+	emptyAbove    int
+	answeredBelow int
+}
+
+type gapSummary struct {
+	rows                  []gapRow
+	maxEmpty, minAnswered float64
+	nEmpty, nAnswered     int
+}
+
+// summariseGap counts, for each floor, the queries on the wrong side of it. The server keeps
+// a result with score >= floor.
+func summariseGap(pts []gapPoint, floors []float64) gapSummary {
+	g := gapSummary{maxEmpty: math.Inf(-1), minAnswered: math.Inf(1)}
+	for _, p := range pts {
+		if p.empty {
+			g.nEmpty++
+			g.maxEmpty = math.Max(g.maxEmpty, p.top)
+		} else {
+			g.nAnswered++
+			g.minAnswered = math.Min(g.minAnswered, p.top)
+		}
+	}
+	for _, f := range floors {
+		row := gapRow{floor: f}
+		for _, p := range pts {
+			switch {
+			case p.empty && p.top >= f:
+				row.emptyAbove++
+			case !p.empty && p.top < f:
+				row.answeredBelow++
+			}
+		}
+		g.rows = append(g.rows, row)
+	}
+	return g
+}
+
+// separates reports whether any single floor keeps every answered query and drops every
+// empty one.
+func (g gapSummary) separates() bool {
+	return g.nEmpty > 0 && g.nAnswered > 0 && g.maxEmpty < g.minAnswered
+}
+
+func floorGrid(lo, hi, step float64) []float64 {
+	n := int(math.Round((hi - lo) / step))
+	out := make([]float64, 0, n+1)
+	for i := 0; i <= n; i++ {
+		out = append(out, math.Round((lo+step*float64(i))*1000)/1000)
+	}
+	return out
+}
+
+// gapPoints collects the top score of each query. With useRerank it takes the rerank score
+// and counts the queries that carry none in missing.
+func gapPoints(qs []setQuery, outs []setOutcome, useRerank bool) (pts []gapPoint, missing int) {
+	for i, q := range qs {
+		o := outs[i]
+		switch {
+		case len(o.keys) == 0:
+			missing++
+		case useRerank && !o.hasRerank:
+			missing++
+		case useRerank:
+			pts = append(pts, gapPoint{top: o.rerank, empty: len(q.want) == 0})
+		default:
+			pts = append(pts, gapPoint{top: o.top, empty: len(q.want) == 0})
+		}
+	}
+	return pts, missing
+}
+
+func gapLines(part, cfg, label string, qs []setQuery, outs []setOutcome, useRerank bool, floors []float64) []string {
+	var lines []string
+	for i, q := range qs {
+		o := outs[i]
+		score := fmt.Sprintf("top=%.4f", o.top)
+		if useRerank {
+			score = "rerank=none"
+			if o.hasRerank {
+				score = fmt.Sprintf("rerank=%.4f", o.rerank)
+			}
+			score += fmt.Sprintf(" top=%.4f", o.top)
+		}
+		lines = append(lines, fmt.Sprintf("EVALSET %s %s %s-query id=%s class=%s project=%s %s text=%q", part, cfg, label, q.id, q.class, q.project, score, q.text))
+	}
+	for _, g := range groupsOf(qs, outs) {
+		pts, _ := gapPoints(g.qs, g.outs, useRerank)
+		if len(pts) == 0 {
+			continue
+		}
+		lo, hi := math.Inf(1), math.Inf(-1)
+		for _, p := range pts {
+			lo, hi = math.Min(lo, p.top), math.Max(hi, p.top)
+		}
+		lines = append(lines, fmt.Sprintf("EVALSET %s %s %s-group group=%s n=%d min=%.4f max=%.4f", part, cfg, label, g.label, len(pts), lo, hi))
+	}
+	pts, missing := gapPoints(qs, outs, useRerank)
+	sum := summariseGap(pts, floors)
+	lines = append(lines, fmt.Sprintf("EVALSET %s %s %s-summary empty_n=%d empty_max=%.4f answered_n=%d answered_min=%.4f missing=%d separates_any_floor=%t",
+		part, cfg, label, sum.nEmpty, sum.maxEmpty, sum.nAnswered, sum.minAnswered, missing, sum.separates()))
+	for _, r := range sum.rows {
+		lines = append(lines, fmt.Sprintf("EVALSET %s %s %s-floor floor=%.2f empty_above=%d/%d answered_below=%d/%d", part, cfg, label, r.floor, r.emptyAbove, sum.nEmpty, r.answeredBelow, sum.nAnswered))
+	}
+	return lines
+}
+
+type summaryRow struct {
+	part, config string
+	overall      groupScore
+	noAnswer     groupScore
+	cross        groupScore
+}
+
+func summaryTable(rows []summaryRow) string {
+	var b strings.Builder
+	w := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
+	row := func(format string, a ...any) { _, _ = fmt.Fprintf(w, format, a...) } // a strings.Builder never fails
+	row("part\tconfig\tMRR@5\tR@5\tjunk(no-answer)\tjunk(cross)\tnewer-first\told-returned\n")
+	for _, r := range rows {
+		row("%s\t%s\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\n", r.part, r.config, r.overall.mrr, r.overall.recall, r.noAnswer.junk, r.cross.junk, r.overall.newerFirst, r.overall.olderReturned)
+	}
+	_ = w.Flush() // a strings.Builder never fails
+	return b.String()
+}
+
+// registerTenantCleanup deletes the tenant of this run. If the first Ensure failed halfway,
+// it looks the tenant up by the id this run asked for.
+func registerTenantCleanup(ctx context.Context, t *testing.T, sdk *graphann.Client, slug string, m *Memory) {
+	t.Helper()
+	id := m.TenantID
+	if id == "" {
+		tn, err := sdk.GetTenant(ctx, serverTenantPrefix+slug)
+		if err != nil || tn == nil || tn.ID == "" {
+			t.Logf("no tenant %q found to clean up (lookup: %v)", slug, err)
+			return
+		}
+		id = tn.ID
+	}
+	deleteTenantOnCleanup(t, sdk, slug, id, evalTenantPrefix)
+}
+
+func TestEvalSet(t *testing.T) {
+	if os.Getenv(evalSetEnv) == "" {
+		t.Skip("set GRAPHANN_EVALSET=1 to run the live evaluation set")
+	}
+	part := envOr(evalSetPartEnv, partDev)
+	if part != partDev && part != partHoldout && part != partAll {
+		t.Fatalf("%s=%q: want dev, holdout or all", evalSetPartEnv, part)
+	}
+	qs := queriesForPart(part)
+	ctx, cancel := context.WithTimeout(context.Background(), evalSetTimeout)
+	t.Cleanup(cancel)
+
+	sdk, err := graphann.NewClient(graphann.WithBaseURL(envOr("GRAPHANN_URL", defaultGraphANNURL)), graphann.WithRetryPolicy(evalRetry()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	slug := fmt.Sprintf("%s%d", evalTenantPrefix, time.Now().UnixNano())
+	mems := map[string]*Memory{
+		projectPay: NewMemory(sdk, slug, evalSetIndexPrefix+projectPay),
+		projectApp: NewMemory(sdk, slug, evalSetIndexPrefix+projectApp),
+	}
+	err = mems[projectPay].Ensure(ctx)
+	registerTenantCleanup(ctx, t, sdk, slug, mems[projectPay])
+	if err != nil {
+		t.Fatalf("ensure %s: %v (tenant %q may exist)", projectPay, err, slug)
+	}
+	if err := mems[projectApp].Ensure(ctx); err != nil {
+		t.Fatalf("ensure %s: %v", projectApp, err)
+	}
+
+	// Document ids are issued in store order per index; the Get check below proves the mapping.
+	keyOf := map[string]map[int]string{projectPay: {}, projectApp: {}}
+	for _, sm := range evalSetMemories {
+		res, err := mems[sm.project].Store(ctx, sm.args)
+		if err != nil || res.Duplicate != nil {
+			t.Fatalf("store %s: duplicate=%v err=%v", sm.key, res.Duplicate != nil, err)
+		}
+		keyOf[sm.project][len(keyOf[sm.project])] = sm.key
+	}
+	for _, sm := range evalSetMemories {
+		for id, key := range keyOf[sm.project] {
+			if key != sm.key {
+				continue
+			}
+			doc, err := mems[sm.project].Get(ctx, id)
+			if err != nil || !strings.Contains(doc.Text, sm.args.Text[:min(len(sm.args.Text), idCheckLen)]) {
+				t.Fatalf("document id %d of %s does not hold memory %s (err %v)", id, sm.project, sm.key, err)
+			}
+		}
+	}
+
+	configs := evalSetConfigs()
+	outcomes := map[string][]setOutcome{}
+	var ran []setConfig
+	for _, c := range configs {
+		outs := make([]setOutcome, len(qs))
+		failed := false
+		for i, q := range qs {
+			hits, err := c.run(ctx, mems[q.project], q.text)
+			if err != nil {
+				if c.required {
+					t.Fatalf("config %s query %s: %v", c.id, q.id, err)
+				}
+				fmt.Printf("EVALSET %s %s SKIPPED error=%q\n", part, c.id, err.Error())
+				failed = true
+				break
+			}
+			outs[i] = toOutcome(hits, keyOf[q.project])
+		}
+		if !failed {
+			outcomes[c.id] = outs
+			ran = append(ran, c)
+		}
+	}
+
+	var rows []summaryRow
+	for _, p := range reportParts(part) {
+		for _, c := range ran {
+			pq, po := partSubset(p, qs, outcomes[c.id])
+			for _, l := range scoreLines(p, c.id, pq, po) {
+				fmt.Println(l)
+			}
+			gs := groupsOf(pq, po)
+			row := summaryRow{part: p, config: c.name}
+			for _, g := range gs {
+				switch g.label {
+				case "overall":
+					row.overall = scoreGroup(g.qs, g.outs)
+				case classNoAnswer:
+					row.noAnswer = scoreGroup(g.qs, g.outs)
+				case classCrossProject:
+					row.cross = scoreGroup(g.qs, g.outs)
+				}
+			}
+			rows = append(rows, row)
+			switch c.id {
+			case "dense-nofloor":
+				printLines(gapLines(p, c.id, "gap", pq, po, false, floorGrid(denseFloorLow, denseFloorHigh, denseFloorStep)))
+			case "rerank":
+				printLines(gapLines(p, c.id, "gap-rerank", pq, po, true, floorGrid(rerankFloorLow, rerankFloorHigh, rerankFloorStep)))
+			}
+		}
+	}
+	fmt.Print("\n" + summaryTable(rows))
+}
+
+func printLines(lines []string) {
+	for _, l := range lines {
+		fmt.Println(l)
+	}
+}
+
+// partSubset keeps the queries of one reported part.
+func partSubset(part string, qs []setQuery, outs []setOutcome) ([]setQuery, []setOutcome) {
+	var pq []setQuery
+	var po []setOutcome
+	for i, q := range qs {
+		if part == partAll || q.part == part {
+			pq, po = append(pq, q), append(po, outs[i])
+		}
+	}
+	return pq, po
 }
