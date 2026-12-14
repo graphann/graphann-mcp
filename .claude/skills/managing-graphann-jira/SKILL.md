@@ -161,7 +161,7 @@ Rules:
 - Every page uses full screen width: create and update pages with `contentWidth: "max"`, and give tables and `jira` macros `data-layout="full-width"`. Operator decision, 2026-12-12.
 - Every claim on a page names its source ticket (GRAPH key) or its doc path. A version or deploy fact comes from a command you ran this session.
 - After a landing, update the ticket first, then the Work status page, then the component page.
-- Page ids: homepage 36274292, Work status 36274414, How we track work 36339714, Licensing architecture 36405291, graphann-core 36405249, graphann-operator 36372484, graphann-license 36405270, graphann-web 36274372, graphann-cloud 36274393. graphann-mcp has no page yet: create it, then record its id here. The homepage lists them too. Find a new page with `searchConfluence` (`space = GRAPHANN AND title = "<title>"`).
+- Page ids: homepage 36274292, Work status 36274414, How we track work 36339714, Licensing architecture 36405291, graphann-core 36405249, graphann-operator 36372484, graphann-license 36405270, graphann-web 36274372, graphann-cloud 36274393, graphann-mcp 36634728. The homepage lists them too. Find a new page with `searchConfluence` (`space = GRAPHANN AND title = "<title>"`).
 - Pages are live docs, except the homepage, which is a classic page: read it with `draft: true` to get its snapshot token before an update. Jira lists are `jira` extension macros (`data-extension-key="jira"`, `macroParams.jqlQuery`). Keep them when you edit.
 
 ## Common mistakes
