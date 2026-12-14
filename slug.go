@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -121,10 +120,10 @@ func resolveIndex() string {
 	return "default"
 }
 
-// encodeMemoryText wraps the user-supplied text with a compact tag prefix so
-// that kind/tags/source are searchable by the embedder. GraphANN's typed
-// metadata schema silently drops arbitrary keys on /documents POST, so we
-// inline them into the text itself. The format is machine-reversible:
+// encodeMemoryText wraps the user-supplied text with a compact tag prefix, the format of
+// memories written without metadata mode. The server keeps user metadata on this instance, but
+// the prefix keeps kind/tags/source in the embedded text and stays readable by older releases.
+// The format is machine-reversible:
 //
 //	[kind:preference tags:go,infra source:chat] <text>
 //
@@ -133,19 +132,11 @@ func resolveIndex() string {
 func encodeMemoryText(kind string, tags []string, source, text string) string {
 	var prefix strings.Builder
 	segs := make([]string, 0, 3)
-	if k := strings.TrimSpace(kind); k != "" {
-		segs = append(segs, fmt.Sprintf("kind:%s", slugify(k)))
+	if k := normKind(kind); k != "" {
+		segs = append(segs, "kind:"+k)
 	}
-	if len(tags) > 0 {
-		cleaned := make([]string, 0, len(tags))
-		for _, t := range tags {
-			if s := slugify(t); s != "" && s != "default" {
-				cleaned = append(cleaned, s)
-			}
-		}
-		if len(cleaned) > 0 {
-			segs = append(segs, "tags:"+strings.Join(cleaned, ","))
-		}
+	if cleaned := normTags(tags); len(cleaned) > 0 {
+		segs = append(segs, "tags:"+strings.Join(cleaned, ","))
 	}
 	if s := strings.TrimSpace(source); s != "" {
 		segs = append(segs, "source:"+strings.NewReplacer("]", ")", "\n", " ").Replace(s))
@@ -158,6 +149,44 @@ func encodeMemoryText(kind string, tags []string, source, text string) string {
 	prefix.WriteString("] ")
 	prefix.WriteString(text)
 	return prefix.String()
+}
+
+// normKind returns the slug of kind, or "" when kind is blank.
+func normKind(kind string) string {
+	if k := strings.TrimSpace(kind); k != "" {
+		return slugify(k)
+	}
+	return ""
+}
+
+// normTags returns the slug of each tag, without blank tags.
+func normTags(tags []string) []string {
+	var out []string
+	for _, t := range tags {
+		if s := slugify(t); s != "" && s != "default" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// encodeMemoryMeta returns the metadata of a memory in metadata mode. Empty fields are left out,
+// and every key is a constant, so caller text is only ever a value.
+func encodeMemoryMeta(kind string, tags []string, source string, created time.Time) map[string]any {
+	md := map[string]any{
+		metaKeyFormat:  metadataFormat,
+		metaKeyCreated: created.UTC().Format(time.RFC3339),
+	}
+	if k := normKind(kind); k != "" {
+		md[metaKeyKind] = k
+	}
+	if t := normTags(tags); len(t) > 0 {
+		md[metaKeyTags] = t
+	}
+	if s := oneLine(source); s != "" {
+		md[metaKeySource] = s
+	}
+	return md
 }
 
 // tagPrefixRe matches only the tag block produced by encodeMemoryText, so

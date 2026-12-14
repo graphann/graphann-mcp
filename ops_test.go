@@ -2,9 +2,16 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
+	"reflect"
+	"regexp"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	graphann "github.com/graphann/graphann-client-go"
 )
@@ -475,5 +482,341 @@ func TestSelectHitsIgnoresRerankWithoutRequest(t *testing.T) {
 	hits := selectHits(&graphann.SearchResponse{Results: []graphann.SearchResult{recallResult("a", 0.9, &low)}}, 5, defaultQueryOpts)
 	if len(hits) != 1 {
 		t.Errorf("hits = %d, want 1: a rerank score must not drop a result when none was requested", len(hits))
+	}
+}
+
+// storedDocs returns the documents of every AddDocuments call, in order.
+func storedDocs(f *fakeAPI) []graphann.Document {
+	var out []graphann.Document
+	for _, r := range f.adds {
+		out = append(out, r.Documents...)
+	}
+	return out
+}
+
+var fixedNow = time.Date(2026, 12, 14, 9, 30, 15, 0, time.UTC)
+
+// metadataMemory returns a ready Memory in metadata mode with a fixed clock.
+func metadataMemory(t *testing.T, f *fakeAPI) *Memory {
+	t.Helper()
+	m := readyMemory(t, f).WithMetadataMode(true)
+	m.now = func() time.Time { return fixedNow }
+	return m
+}
+
+func TestStoreFlagOffWritesPrefixText(t *testing.T) {
+	f := newFake()
+	m := readyMemory(t, f)
+	args := StoreArgs{Text: "Prefer tabs", Kind: "Preference", Tags: []string{"Go", "Infra"}, Source: "chat"}
+	if _, err := m.Store(context.Background(), args); err != nil {
+		t.Fatal(err)
+	}
+	docs := storedDocs(f)
+	if len(docs) != 1 {
+		t.Fatalf("documents = %d, want 1", len(docs))
+	}
+	d := docs[0]
+	if want := "[kind:preference tags:go,infra source:chat] Prefer tabs"; d.Text != want {
+		t.Errorf("text = %q, want %q", d.Text, want)
+	}
+	if d.Metadata != nil || d.Upsert {
+		t.Errorf("metadata = %v, upsert = %v, want none", d.Metadata, d.Upsert)
+	}
+	if !regexp.MustCompile(`^mem_[0-9a-f]{32}$`).MatchString(d.ID) {
+		t.Errorf("id = %q, want mem_ and 32 hex characters", d.ID)
+	}
+	if _, err := m.Store(context.Background(), StoreArgs{Text: "Another fact entirely"}); err != nil {
+		t.Fatal(err)
+	}
+	if ids := storedDocs(f); ids[0].ID == ids[1].ID {
+		t.Errorf("flag off must give each write a random id, got %q twice", ids[0].ID)
+	}
+	if f.lookups != 0 {
+		t.Errorf("lookups = %d, want 0 with the flag off", f.lookups)
+	}
+}
+
+func TestStoreMetadataModeDocument(t *testing.T) {
+	cases := []struct {
+		want map[string]any
+		name string
+		args StoreArgs
+	}{
+		{map[string]any{"kind": "preference", "tags": []string{"go", "infra"}, "source": "chat"}, "all fields",
+			StoreArgs{Text: "Prefer tabs", Kind: "Preference", Tags: []string{"Go", "Infra"}, Source: " chat "}},
+		{map[string]any{}, "no fields", StoreArgs{Text: "Prefer tabs"}},
+		{map[string]any{"kind": "fact"}, "kind only", StoreArgs{Text: "Prefer tabs", Kind: "fact"}},
+		{map[string]any{}, "blank fields are left out", StoreArgs{Text: "Prefer tabs", Kind: "  ", Tags: []string{"", "  "}, Source: "\n"}},
+		{map[string]any{"source": "a b"}, "source stays one line", StoreArgs{Text: "Prefer tabs", Source: "a\nb"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFake()
+			m := metadataMemory(t, f)
+			if _, err := m.Store(context.Background(), c.args); err != nil {
+				t.Fatal(err)
+			}
+			docs := storedDocs(f)
+			if len(docs) != 1 {
+				t.Fatalf("documents = %d, want 1", len(docs))
+			}
+			d := docs[0]
+			if d.Text != "Prefer tabs" {
+				t.Errorf("text = %q, want the clean text", d.Text)
+			}
+			if !d.Upsert || d.ID != stableMemoryID("Prefer tabs") {
+				t.Errorf("id = %q upsert = %v, want the stable id with upsert", d.ID, d.Upsert)
+			}
+			want := map[string]any{"mem_format": metadataFormat, "created_at": "2026-12-14T09:30:15Z"}
+			maps.Copy(want, c.want)
+			if !reflect.DeepEqual(d.Metadata, want) {
+				t.Errorf("metadata = %#v, want %#v", d.Metadata, want)
+			}
+		})
+	}
+}
+
+func TestStableMemoryID(t *testing.T) {
+	const base = "Deploys use ArgoCD"
+	cases := []struct {
+		name, text string
+		same       bool
+	}{
+		{"identical", base, true},
+		{"outer white space", "  Deploys use ArgoCD\n", true},
+		{"inner runs of white space", "Deploys   use\tArgoCD", true},
+		{"newline between words", "Deploys use\nArgoCD", true},
+		{"different case", "deploys use argocd", false},
+		{"different words", "Deploys use Flux", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := stableMemoryID(c.text) == stableMemoryID(base); got != c.same {
+				t.Errorf("same id = %v, want %v", got, c.same)
+			}
+		})
+	}
+	if got, want := stableMemoryID(base), "mem_77758b4b170b7e115db6c3ccfb46f021"; got != want {
+		t.Errorf("id = %q, want %q", got, want)
+	}
+}
+
+func TestStoreMetadataModeSkipsDuplicate(t *testing.T) {
+	f := newFake()
+	m := metadataMemory(t, f)
+	ctx := context.Background()
+	const text = "The user prefers tabs over spaces in Go code."
+	// The live scores of an exact duplicate: 0.9675 for clean text, 0.96 with a prefix.
+	f.scores[text] = 0.9675
+	if r, err := m.Store(ctx, StoreArgs{Text: text, Kind: "preference"}); err != nil || r.Duplicate != nil {
+		t.Fatalf("first store: %+v %v", r, err)
+	}
+	r, err := m.Store(ctx, StoreArgs{Text: "the user prefers tabs over spaces in Go code"})
+	if err != nil || r.Duplicate == nil {
+		t.Fatalf("second store must skip: %+v %v", r, err)
+	}
+	if r.Duplicate.Meta == nil || r.Duplicate.Meta.Kind != "preference" || r.Duplicate.Text != text {
+		t.Errorf("duplicate = %+v, want the existing metadata-mode memory", r.Duplicate)
+	}
+	if liveDocs(f) != 1 || len(storedDocs(f)) != 1 {
+		t.Errorf("live = %d, writes = %d, want 1 and 1", liveDocs(f), len(storedDocs(f)))
+	}
+}
+
+func TestStoreMetadataModeConcurrentSameText(t *testing.T) {
+	const writers = 8
+	f := newFake()
+	f.blindSearch = true // every writer passes the duplicate check
+	m := metadataMemory(t, f)
+	var wg sync.WaitGroup
+	errs := make(chan error, writers)
+	for range writers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := m.Store(context.Background(), StoreArgs{Text: "Deploys use ArgoCD", Kind: "decision"})
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Errorf("store: %v", err)
+		}
+	}
+	if got := liveDocs(f); got != 1 {
+		t.Fatalf("live documents = %d, want 1", got)
+	}
+	if got := len(storedDocs(f)); got != writers {
+		t.Errorf("writes = %d, want %d (every writer reached the write)", got, writers)
+	}
+	if f.lookups != 1 {
+		t.Errorf("capability checks = %d, want 1", f.lookups)
+	}
+}
+
+func TestStoreReportsTheChunkOfThisWrite(t *testing.T) {
+	f := newFake()
+	f.blindSearch = true
+	m := metadataMemory(t, f)
+	var got []string
+	for range 2 {
+		r, err := m.Store(context.Background(), StoreArgs{Text: "Deploys use ArgoCD"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, r.ChunkID)
+	}
+	if want := []string{"chunk-0", "chunk-1"}; !slices.Equal(got, want) {
+		t.Errorf("chunk ids = %v, want %v: the second upsert gets a new id", got, want)
+	}
+}
+
+func TestStoreCapabilityFallback(t *testing.T) {
+	const writers = 8
+	logs := captureLog(t)
+	f := newFake()
+	f.dropMetadata = true
+	m := metadataMemory(t, f)
+	secret := make([]string, writers)
+	var wg sync.WaitGroup
+	for i := range writers {
+		secret[i] = fmt.Sprintf("Confidential fact number %d", i)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := m.Store(context.Background(), StoreArgs{Text: secret[i], Kind: "fact", Tags: []string{"x"}, Source: "chat"}); err != nil {
+				t.Errorf("store: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if f.lookups != 1 {
+		t.Errorf("capability checks = %d, want 1", f.lookups)
+	}
+	if got := liveDocs(f); got != writers {
+		t.Fatalf("live documents = %d, want %d", got, writers)
+	}
+	for _, d := range f.docs {
+		if d.deleted {
+			continue
+		}
+		if !strings.HasPrefix(d.chunks[0], "[kind:fact tags:x source:chat] Confidential fact number ") {
+			t.Errorf("stored text = %q, want the prefix format", d.chunks[0])
+		}
+	}
+	// One write in metadata mode, then the rewrite; every other write goes straight to the prefix.
+	var metaWrites int
+	for _, d := range storedDocs(f) {
+		if d.Metadata != nil {
+			metaWrites++
+		}
+		if !d.Upsert || !strings.HasPrefix(d.ID, memoryIDPrefix) {
+			t.Errorf("document %+v: want a stable id with upsert", d)
+		}
+	}
+	if metaWrites != 1 {
+		t.Errorf("metadata-mode writes = %d, want 1", metaWrites)
+	}
+	if n := strings.Count(logs.String(), "prefix format"); n != 1 {
+		t.Errorf("fallback log lines = %d, want 1\n%s", n, logs.String())
+	}
+	for _, s := range append(secret, "chat") {
+		if strings.Contains(logs.String(), s) {
+			t.Errorf("log shows memory data %q:\n%s", s, logs.String())
+		}
+	}
+	// Later stores stay in the prefix format and do not check again.
+	before := f.lookups
+	if _, err := m.Store(context.Background(), StoreArgs{Text: "A later fact", Kind: "fact"}); err != nil {
+		t.Fatal(err)
+	}
+	last := storedDocs(f)[len(storedDocs(f))-1]
+	if last.Metadata != nil || last.Text != "[kind:fact] A later fact" || f.lookups != before {
+		t.Errorf("later store = %+v (lookups %d -> %d), want the prefix format and no check", last, before, f.lookups)
+	}
+}
+
+func TestStoreCapabilityKept(t *testing.T) {
+	f := newFake()
+	m := metadataMemory(t, f)
+	for _, text := range []string{"first fact", "second fact"} {
+		if _, err := m.Store(context.Background(), StoreArgs{Text: text}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if f.lookups != 1 {
+		t.Errorf("capability checks = %d, want 1", f.lookups)
+	}
+	for _, d := range storedDocs(f) {
+		if d.Metadata == nil {
+			t.Errorf("document %+v lost its metadata", d)
+		}
+	}
+}
+
+func TestStoreCapabilityCheckErrorRetries(t *testing.T) {
+	logs := captureLog(t)
+	f := newFake()
+	api := &failingAPI{fakeAPI: f, lookupErr: errors.New("boom")}
+	m := NewMemory(api, "u-claude", "proj").WithMetadataMode(true)
+	if _, err := m.Store(context.Background(), StoreArgs{Text: "first fact"}); err != nil {
+		t.Fatalf("a failed check must not fail the store: %v", err)
+	}
+	if !strings.Contains(logs.String(), "metadata check failed") {
+		t.Errorf("want a log line for the failed check:\n%s", logs.String())
+	}
+	api.lookupErr = nil
+	if _, err := m.Store(context.Background(), StoreArgs{Text: "second fact"}); err != nil {
+		t.Fatal(err)
+	}
+	if f.lookups != 1 {
+		t.Errorf("lookups = %d, want the check to run again and pass once", f.lookups)
+	}
+	for _, d := range storedDocs(f) {
+		if d.Metadata == nil || d.Text != strings.TrimSpace(d.Text) {
+			t.Errorf("document %+v: want metadata mode", d)
+		}
+	}
+}
+
+func TestMetadataModeRoundTripThroughTools(t *testing.T) {
+	cases := []struct {
+		name string
+		text string
+	}{
+		{"plain text", "Deploys use ArgoCD"},
+		{"text that looks like a prefix", "[source:foo] bar"},
+		{"text that looks like a full prefix", "[kind:fact tags:a source:b] body"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t, nil)
+			h.mem.WithMetadataMode(true).now = func() time.Time { return fixedNow }
+			res, err := h.call(t, toolStore, map[string]any{"text": c.text, "kind": "decision", "tags": []string{"ci"}, "source": "chat"})
+			if err != nil || res.IsError {
+				t.Fatalf("store: err=%v res=%+v", err, res)
+			}
+			meta := fmt.Sprintf("scope:project date:2026-12-14 kind:decision tags:ci source:chat] %s\n", c.text)
+			calls := []struct {
+				args map[string]any
+				tool string
+				want string
+			}{
+				{map[string]any{"id": 0}, toolGet, "(#0) [" + meta},
+				{map[string]any{"query": c.text}, toolSearch, "(#0) [score:1.000 " + meta},
+				{nil, toolListRecent, "(#0) [" + meta},
+			}
+			for _, call := range calls {
+				res, err := h.call(t, call.tool, call.args)
+				if err != nil || res.IsError {
+					t.Fatalf("%s: err=%v res=%+v", call.tool, err, res)
+				}
+				if text := resultText(t, res); !strings.Contains(text, call.want) {
+					t.Errorf("%s: missing %q\n%s", call.tool, call.want, text)
+				}
+			}
+		})
 	}
 }

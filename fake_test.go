@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
@@ -105,14 +106,28 @@ func (f *fakeAPI) AddDocuments(_ context.Context, _, _ string, r graphann.AddDoc
 			}
 		}
 		doc := &fakeDoc{externalID: d.ID, chunks: []string{d.Text}}
-		if m, ok := d.Metadata.(map[string]any); ok && !f.dropMetadata {
-			doc.meta = m
+		if d.Metadata != nil && !f.dropMetadata {
+			doc.meta = jsonRoundTrip(d.Metadata)
 		}
 		f.docs = append(f.docs, doc)
 		resp.Added++
 		resp.ChunkIDs = append(resp.ChunkIDs, fmt.Sprintf("chunk-%d", len(f.docs)-1))
 	}
 	return resp, nil
+}
+
+// jsonRoundTrip returns v as the server stores and returns it: numbers become float64 and lists
+// become []any.
+func jsonRoundTrip(v any) map[string]any {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(b, &out); err != nil {
+		panic(err)
+	}
+	return out
 }
 
 // LookupEntry returns the live document with external id ext and its metadata, or nil.

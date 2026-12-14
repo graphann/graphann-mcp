@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"time"
 
 	graphann "github.com/graphann/graphann-client-go"
 )
@@ -55,6 +56,7 @@ const lookupPageSize = 5
 type Memory struct {
 	Client     graphAPI
 	lookup     entryLookup
+	now        func() time.Time
 	resolve    func(context.Context) (projectIndex, error)
 	TenantSlug string
 	IndexSlug  string
@@ -65,7 +67,17 @@ type Memory struct {
 	oldDirSlug string
 	resolution string
 	mu         sync.Mutex
-	ready      bool
+	// formatMu guards format, and is held across the first metadata-mode write and its check.
+	formatMu     sync.Mutex
+	format       storeFormat
+	metadataMode bool
+	ready        bool
+}
+
+// WithMetadataMode turns metadata mode for memory_store on or off. Call it before the first use.
+func (m *Memory) WithMetadataMode(on bool) *Memory {
+	m.metadataMode = on
+	return m
 }
 
 // NewMemory builds a Memory scoped to the given friendly slugs. IDs are
@@ -74,6 +86,7 @@ func NewMemory(api graphAPI, tenantSlug, indexSlug string) *Memory {
 	return &Memory{
 		Client:     api,
 		lookup:     lookupFor(api),
+		now:        time.Now,
 		TenantSlug: tenantSlug,
 		IndexSlug:  indexSlug,
 		indexDesc:  "per-project Claude Code memory index",

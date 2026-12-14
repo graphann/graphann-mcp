@@ -27,7 +27,7 @@ const (
 // github.com/google/jsonschema-go.
 type StoreArgs struct {
 	Text   string   `json:"text" jsonschema:"the fact, preference, decision, or note to remember. Keep it self-contained — future recall will retrieve this verbatim."`
-	Kind   string   `json:"kind,omitempty" jsonschema:"optional category such as fact, preference, decision, event, todo, or reference. Stored as a searchable tag prefix."`
+	Kind   string   `json:"kind,omitempty" jsonschema:"optional category such as fact, preference, decision, event, todo, or reference. Stored with the memory."`
 	Source string   `json:"source,omitempty" jsonschema:"optional source hint: file path, URL, or a short conversational marker."`
 	Tags   []string `json:"tags,omitempty" jsonschema:"optional free-form tags for filtering and future retrieval. Short lowercase words are best."`
 }

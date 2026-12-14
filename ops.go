@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -52,6 +53,8 @@ const (
 	// group a memory's chunks and start a related search from it.
 	memoryIDPrefix = "mem_"
 	memoryIDBytes  = 16
+	// stableIDHexLen is the length of the hash in the external id of a metadata-mode memory.
+	stableIDHexLen = 32
 	// metaLookupParallel bounds the metadata lookups of one memory_list_recent call.
 	metaLookupParallel = 8
 	// relatedDiversity spreads a two-hop walk over different neighbours. On a GraphANN
@@ -226,6 +229,15 @@ type StoreResult struct {
 	Chunks    int
 }
 
+// storeFormat is how a process writes memories in metadata mode, once it has checked the server.
+type storeFormat int
+
+const (
+	formatUnchecked storeFormat = iota
+	formatMetadata
+	formatPrefix
+)
+
 // Store persists a memory unless a lexically equivalent one already exists.
 func (m *Memory) Store(ctx context.Context, args StoreArgs) (StoreResult, error) {
 	text := strings.TrimSpace(args.Text)
@@ -238,13 +250,19 @@ func (m *Memory) Store(ctx context.Context, args StoreArgs) (StoreResult, error)
 	if dup, ok := m.findDuplicate(ctx, text); ok {
 		return StoreResult{Duplicate: &dup}, nil
 	}
+	if m.metadataMode {
+		return m.storeStable(ctx, args, text)
+	}
 	id, err := newMemoryID()
 	if err != nil {
 		return StoreResult{}, fmt.Errorf("store: %w", err)
 	}
-	resp, err := m.Client.AddDocuments(ctx, m.TenantID, m.IndexID, graphann.AddDocumentsRequest{
-		Documents: []graphann.Document{{ID: id, Text: encodeMemoryText(args.Kind, args.Tags, args.Source, text)}},
-	})
+	return m.put(ctx, graphann.Document{ID: id, Text: encodeMemoryText(args.Kind, args.Tags, args.Source, text)})
+}
+
+// put writes one document and reports the chunks of this write.
+func (m *Memory) put(ctx context.Context, doc graphann.Document) (StoreResult, error) {
+	resp, err := m.Client.AddDocuments(ctx, m.TenantID, m.IndexID, graphann.AddDocumentsRequest{Documents: []graphann.Document{doc}})
 	if err != nil {
 		return StoreResult{}, fmt.Errorf("store: %w", err)
 	}
@@ -252,6 +270,76 @@ func (m *Memory) Store(ctx context.Context, args StoreArgs) (StoreResult, error)
 		return StoreResult{}, errors.New("store: GraphANN reported 0 documents added")
 	}
 	return StoreResult{ChunkID: resp.ChunkIDs[0], Chunks: len(resp.ChunkIDs)}, nil
+}
+
+// stableMemoryID returns the external id of a memory in metadata mode. It derives from the text
+// with white space collapsed, so the same text always upserts one document.
+func stableMemoryID(text string) string {
+	sum := sha256.Sum256([]byte(strings.Join(strings.Fields(text), " ")))
+	return memoryIDPrefix + hex.EncodeToString(sum[:])[:stableIDHexLen]
+}
+
+// storeStable writes under the stable id with upsert. Until a process has checked that the server
+// keeps metadata, one store at a time writes, reads the record back and settles the format.
+func (m *Memory) storeStable(ctx context.Context, args StoreArgs, text string) (StoreResult, error) {
+	id := stableMemoryID(text)
+	m.formatMu.Lock()
+	if m.format != formatUnchecked {
+		f := m.format
+		m.formatMu.Unlock()
+		return m.putStable(ctx, args, text, id, f)
+	}
+	defer m.formatMu.Unlock()
+	res, err := m.putStable(ctx, args, text, id, formatMetadata)
+	if err != nil {
+		return StoreResult{}, err
+	}
+	kept, err := m.keptMetadata(ctx, id)
+	if err != nil {
+		log.Printf("store: metadata check failed, the next store checks again: %v", err)
+		return res, nil
+	}
+	if kept {
+		m.format = formatMetadata
+		return res, nil
+	}
+	log.Printf("store: the server dropped the metadata, so this process stores the prefix format")
+	res, err = m.putStable(ctx, args, text, id, formatPrefix)
+	if err != nil {
+		return StoreResult{}, fmt.Errorf("rewrite in prefix format: %w", err)
+	}
+	m.format = formatPrefix
+	return res, nil
+}
+
+func (m *Memory) putStable(ctx context.Context, args StoreArgs, text, id string, f storeFormat) (StoreResult, error) {
+	doc := graphann.Document{ID: id, Upsert: true}
+	if f == formatMetadata {
+		doc.Text, doc.Metadata = text, encodeMemoryMeta(args.Kind, args.Tags, args.Source, m.now())
+	} else {
+		doc.Text = encodeMemoryText(args.Kind, args.Tags, args.Source, text)
+	}
+	return m.put(ctx, doc)
+}
+
+// errNoLookup means the client cannot read metadata back.
+var errNoLookup = errors.New("the client cannot look up a document by external id")
+
+// keptMetadata reads the record with external id id back and reports whether the server kept its
+// metadata. A lookup by id is exact, unlike a search by text, whose rank can hide the record.
+func (m *Memory) keptMetadata(ctx context.Context, id string) (bool, error) {
+	if m.lookup == nil {
+		return false, errNoLookup
+	}
+	entry, err := m.lookup.LookupEntry(ctx, m.TenantID, m.IndexID, id)
+	if err != nil {
+		return false, err
+	}
+	if entry == nil {
+		return false, errors.New("the stored record is not listed yet")
+	}
+	_, ok := decodeMemoryMeta(entry.Metadata)
+	return ok, nil
 }
 
 // findDuplicate reports a stored memory equivalent to text. A failed probe

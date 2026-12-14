@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"math"
+	"strings"
 	"testing"
 )
 
@@ -120,3 +121,75 @@ func TestRecallConfigValidate(t *testing.T) {
 
 func nan() float64    { return math.NaN() }
 func posInf() float64 { return math.Inf(1) }
+
+func TestStoreMetadataFromEnv(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   string
+		want    bool
+		wantErr bool
+	}{
+		{"unset is off", "", false, false},
+		{"blank is off", "  ", false, false},
+		{"1", "1", true, false},
+		{"true", "true", true, false},
+		{"upper case true", "TRUE", true, false},
+		{"0", "0", false, false},
+		{"false", "false", false, false},
+		{"padded", " true ", true, false},
+		{"yes is invalid", "yes", false, true},
+		{"on is invalid", "on", false, true},
+		{"2 is invalid", "2", false, true},
+		{"t is invalid", "t", false, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := storeMetadataFromEnv(func(k string) string {
+				if k != storeMetadataEnv {
+					t.Errorf("read %q, want %q", k, storeMetadataEnv)
+				}
+				return tc.value
+			})
+			if (err != nil) != tc.wantErr || got != tc.want {
+				t.Errorf("got (%v, %v), want (%v, wantErr %v)", got, err, tc.want, tc.wantErr)
+			}
+			if err != nil && !strings.Contains(err.Error(), storeMetadataEnv) {
+				t.Errorf("error %q must name the variable", err)
+			}
+		})
+	}
+}
+
+func TestStoreMetadataFlagOverridesEnv(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		env  bool
+		want bool
+	}{
+		{"default is off", nil, false, false},
+		{"env on", nil, true, true},
+		{"flag on", []string{"-store-metadata"}, false, true},
+		{"flag off wins over env on", []string{"-store-metadata=false"}, true, false},
+		{"flag on with env on", []string{"-store-metadata=true"}, true, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := flag.NewFlagSet("test", flag.ContinueOnError)
+			fs.SetOutput(discard{})
+			read := registerStoreFlag(fs, tc.env)
+			if err := fs.Parse(tc.args); err != nil {
+				t.Fatal(err)
+			}
+			if got := read(); got != tc.want {
+				t.Errorf("store metadata = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	fs.SetOutput(discard{})
+	registerStoreFlag(fs, false)
+	if err := fs.Parse([]string{"-store-metadata=maybe"}); err == nil {
+		t.Error("an invalid flag value must be a parse error")
+	}
+}

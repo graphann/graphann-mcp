@@ -43,6 +43,29 @@ const (
 	recallMinRerankEnv = "GRAPHANN_RECALL_MIN_RERANK"
 )
 
+// storeMetadataEnv turns on metadata mode for memory_store. A flag overrides it.
+const storeMetadataEnv = "GRAPHANN_STORE_METADATA"
+
+// storeMetadataFromEnv reads storeMetadataEnv. An unset or blank value is off; a value other than
+// 1, true, 0 or false is an error.
+func storeMetadataFromEnv(getenv func(string) string) (bool, error) {
+	raw := strings.TrimSpace(getenv(storeMetadataEnv))
+	switch strings.ToLower(raw) {
+	case "", "0", "false":
+		return false, nil
+	case "1", "true":
+		return true, nil
+	}
+	return false, fmt.Errorf("%s=%q: want 1, true, 0 or false", storeMetadataEnv, raw)
+}
+
+// registerStoreFlag defines -store-metadata on fs with the default env, so a flag wins over its
+// environment variable. The returned function reads the parsed value.
+func registerStoreFlag(fs *flag.FlagSet, env bool) func() bool {
+	on := fs.Bool("store-metadata", env, "store memories as clean text with metadata (or $"+storeMetadataEnv+")")
+	return func() bool { return *on }
+}
+
 // recallConfigFromEnv returns the recall thresholds with the environment overrides applied. A
 // value that is not a finite number is an error.
 func recallConfigFromEnv(getenv func(string) string) (recallConfig, error) {
@@ -108,6 +131,11 @@ func main() {
 		log.Fatalf("recall thresholds: %v", err)
 	}
 	recallFrom := registerRecallFlags(flag.CommandLine, envRecall)
+	envStore, err := storeMetadataFromEnv(os.Getenv)
+	if err != nil {
+		log.Fatalf("store format: %v", err)
+	}
+	storeFrom := registerStoreFlag(flag.CommandLine, envStore)
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 
@@ -151,7 +179,7 @@ func main() {
 	}
 	defer func() { _ = sdk.Close() }()
 
-	mem := NewResolvingMemory(sdk, *tenant, resolve)
+	mem := NewResolvingMemory(sdk, *tenant, resolve).WithMetadataMode(storeFrom())
 
 	// Best-effort eager bootstrap so we surface connectivity / auth issues at
 	// startup rather than on the first tool call. Failures are logged but do
