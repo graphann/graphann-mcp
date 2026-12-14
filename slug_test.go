@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestSlugify(t *testing.T) {
 	cases := []struct {
@@ -67,5 +70,39 @@ func TestStripTagPrefix(t *testing.T) {
 		if got := stripTagPrefix(c.in); got != c.out {
 			t.Errorf("stripTagPrefix(%q) = %q, want %q", c.in, got, c.out)
 		}
+	}
+}
+
+func TestParseMemoryText(t *testing.T) {
+	cases := []struct {
+		name   string
+		in     string
+		kind   string
+		source string
+		body   string
+		tags   []string
+	}{
+		{name: "kind tags source", in: "[kind:preference tags:go,infra source:chat] Prefer tabs", kind: "preference", tags: []string{"go", "infra"}, source: "chat", body: "Prefer tabs"},
+		{name: "kind only", in: "[kind:decision] Use ArgoCD", kind: "decision", tags: nil, source: "", body: "Use ArgoCD"},
+		{name: "tags only", in: "[tags:db] Postgres", kind: "", tags: []string{"db"}, source: "", body: "Postgres"},
+		{name: "source with spaces", in: "[kind:note source:my notes file] body", kind: "note", tags: nil, source: "my notes file", body: "body"},
+		{name: "no prefix", in: "plain note", kind: "", tags: nil, source: "", body: "plain note"},
+		{name: "user bracket is body", in: "[WIP] finish", kind: "", tags: nil, source: "", body: "[WIP] finish"},
+		{name: "multi-line body", in: "[kind:a] one\ntwo", kind: "a", tags: nil, source: "", body: "one\ntwo"},
+		{name: "empty", in: "", kind: "", tags: nil, source: "", body: ""},
+		// Looks wrong: unprefixed text that starts like a prefix is read as one.
+		{name: "unprefixed text that looks like a prefix", in: "[source:foo] bar", kind: "", tags: nil, source: "foo", body: "bar"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			kind, tags, source, body := parseMemoryText(c.in)
+			if kind != c.kind || source != c.source || body != c.body || !slices.Equal(tags, c.tags) {
+				t.Errorf("parseMemoryText(%q) = (%q, %v, %q, %q), want (%q, %v, %q, %q)",
+					c.in, kind, tags, source, body, c.kind, c.tags, c.source, c.body)
+			}
+			if want := stripTagPrefix(c.in); body != want {
+				t.Errorf("body = %q, want stripTagPrefix %q", body, want)
+			}
+		})
 	}
 }

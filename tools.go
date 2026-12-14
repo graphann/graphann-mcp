@@ -18,10 +18,6 @@ const (
 	recentMaxK      = 50
 	relatedDefaultK = 5
 	relatedMaxK     = 20
-
-	recallSnippetLen = 300
-	searchSnippetLen = 400
-	forgetSnippetLen = 200
 )
 
 // ---- memory_store -------------------------------------------------------
@@ -36,7 +32,7 @@ type StoreArgs struct {
 	Tags   []string `json:"tags,omitempty" jsonschema:"optional free-form tags for filtering and future retrieval. Short lowercase words are best."`
 }
 
-func registerStore(server *mcp.Server, mem *Memory) {
+func registerStore(server *mcp.Server, mem *Memory, f *formatter) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "memory_store",
 		Description: "Persist a fact, preference, decision, or note into the current project's long-term memory. " +
@@ -50,10 +46,7 @@ func registerStore(server *mcp.Server, mem *Memory) {
 			return errorResult(err.Error()), nil, nil
 		}
 		if res.Duplicate != nil {
-			return textResult(fmt.Sprintf(
-				"Skipped — already stored as memory %s (similarity %.2f):\n  %s",
-				hitLabel(*res.Duplicate), res.Duplicate.Score, truncate(stripTagPrefix(res.Duplicate.Text), forgetSnippetLen),
-			)), nil, nil
+			return formatted(f.duplicate(*res.Duplicate))
 		}
 		return textResult(fmt.Sprintf("Stored memory %s in index %s.", res.ChunkID, mem.IndexID)), nil, nil
 	})
@@ -67,7 +60,7 @@ type SearchArgs struct {
 	K     int    `json:"k,omitempty" jsonschema:"maximum number of results (default 10, max 100)"`
 }
 
-func registerSearch(server *mcp.Server, mem *Memory) {
+func registerSearch(server *mcp.Server, mem *Memory, f *formatter) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "memory_search",
 		Description: "Search long-term memory and return ranked results with similarity scores and ids. " +
@@ -85,7 +78,7 @@ func registerSearch(server *mcp.Server, mem *Memory) {
 		if err != nil {
 			return errorResult(fmt.Sprintf("search: %v", err)), nil, nil
 		}
-		return textResult(formatSearchResults(q, hits)), nil, nil
+		return formatted(f.search(q, hits))
 	})
 }
 
@@ -97,7 +90,7 @@ type RecallArgs struct {
 	K     int    `json:"k,omitempty" jsonschema:"maximum number of items to return (default 5, max 20)"`
 }
 
-func registerRecall(server *mcp.Server, mem *Memory) {
+func registerRecall(server *mcp.Server, mem *Memory, f *formatter) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "memory_recall",
 		Description: "Recall the most relevant memories for the current task as a compact context block. " +
@@ -115,7 +108,7 @@ func registerRecall(server *mcp.Server, mem *Memory) {
 		if err != nil {
 			return errorResult(fmt.Sprintf("recall: %v", err)), nil, nil
 		}
-		return textResult(formatRecall(q, hits)), nil, nil
+		return formatted(f.recall(q, hits))
 	})
 }
 
@@ -127,7 +120,7 @@ type ForgetArgs struct {
 	Query string `json:"query,omitempty" jsonschema:"natural-language description of the memory to forget. Must confidently identify a single memory — refine the query or pass id if results are ambiguous."`
 }
 
-func registerForget(server *mcp.Server, mem *Memory) {
+func registerForget(server *mcp.Server, mem *Memory, f *formatter) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "memory_forget",
 		Description: "Delete a memory from long-term storage, by document id or by natural-language query. " +
@@ -143,10 +136,9 @@ func registerForget(server *mcp.Server, mem *Memory) {
 			return errorResult(err.Error()), nil, nil
 		}
 		if res.Refused != "" {
-			return textResult(formatForgetRefusal(q, res)), nil, nil
+			return formatted(f.forgetRefusal(q, res))
 		}
-		return textResult(fmt.Sprintf("Forgot memory %s (%d chunk(s)):\n  %s",
-			hitLabel(res.Deleted), res.Chunks, truncate(stripTagPrefix(res.Deleted.Text), forgetSnippetLen))), nil, nil
+		return formatted(f.forgot(res.Deleted, res.Chunks))
 	})
 }
 
@@ -159,7 +151,7 @@ type RelatedArgs struct {
 	Hops int `json:"hops,omitempty" jsonschema:"1 (default) for memories similar to the source; 2 to walk through another memory and surface connections a direct search does not show"`
 }
 
-func registerRelated(server *mcp.Server, mem *Memory) {
+func registerRelated(server *mcp.Server, mem *Memory, f *formatter) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "memory_related",
 		Description: "Find memories related to one stored memory, by its document id, without writing a query. " +
@@ -174,7 +166,28 @@ func registerRelated(server *mcp.Server, mem *Memory) {
 		if res.Refused != "" {
 			return textResult("Nothing related — " + res.Refused + "."), nil, nil
 		}
-		return textResult(formatRelated(args.ID, res)), nil, nil
+		return formatted(f.related(args.ID, res))
+	})
+}
+
+// ---- memory_get ---------------------------------------------------------
+
+// GetArgs is the schema for the memory_get tool.
+type GetArgs struct {
+	ID int `json:"id" jsonschema:"document id of the memory (the #N shown by memory_search, memory_recall and memory_list_recent)"`
+}
+
+func registerGet(server *mcp.Server, mem *Memory, f *formatter) {
+	mcp.AddTool(server, &mcp.Tool{
+		Name: getToolName,
+		Description: "Read the full, uncut text of one memory by its document id. " +
+			"Use it when a result is marked [cut: ...]. The text comes with its scope, date, kind, tags and source.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, args GetArgs) (*mcp.CallToolResult, any, error) {
+		h, err := mem.Get(ctx, args.ID)
+		if err != nil {
+			return errorResult(err.Error()), nil, nil
+		}
+		return formatted(f.get(h))
 	})
 }
 
@@ -185,7 +198,7 @@ type ListRecentArgs struct {
 	K int `json:"k,omitempty" jsonschema:"maximum number of recent items to return (default 10, max 50)"`
 }
 
-func registerListRecent(server *mcp.Server, mem *Memory) {
+func registerListRecent(server *mcp.Server, mem *Memory, f *formatter) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "memory_list_recent",
 		Description: "List the most recently stored memories in this project, newest first. " +
@@ -202,12 +215,7 @@ func registerListRecent(server *mcp.Server, mem *Memory) {
 		if len(items) == 0 {
 			return textResult("No live memories found in the most recent document range."), nil, nil
 		}
-		var b strings.Builder
-		fmt.Fprintf(&b, "[Memory: %d recent item(s) out of %d total documents]\n", len(items), total)
-		for i, it := range items {
-			fmt.Fprintf(&b, "%d. (#%d) %s\n", i+1, it.DocID, truncate(it.Text, recallSnippetLen))
-		}
-		return textResult(b.String()), nil, nil
+		return formatted(f.recent(items, total))
 	})
 }
 
@@ -259,6 +267,14 @@ func hitLabel(h Hit) string {
 	return h.ChunkID
 }
 
+// formatted turns formatter output into a tool result. A formatting failure is a tool error.
+func formatted(text string, err error) (*mcp.CallToolResult, any, error) {
+	if err != nil {
+		return errorResult(err.Error()), nil, nil
+	}
+	return textResult(text), nil, nil
+}
+
 // textResult wraps a plain-text response into an MCP CallToolResult.
 func textResult(s string) *mcp.CallToolResult {
 	return &mcp.CallToolResult{
@@ -276,69 +292,4 @@ func errorResult(msg string) *mcp.CallToolResult {
 		IsError: true,
 		Content: []mcp.Content{&mcp.TextContent{Text: msg}},
 	}
-}
-
-func formatSearchResults(query string, hits []Hit) string {
-	if len(hits) == 0 {
-		return fmt.Sprintf("No memories found for %q.", query)
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "Found %d memory item(s) for %q:\n", len(hits), query)
-	for i, h := range hits {
-		fmt.Fprintf(&b, "\n%d. [score %.3f] %s\n   id: %s\n",
-			i+1, h.Score, truncate(stripTagPrefix(h.Text), searchSnippetLen), hitLabel(h))
-	}
-	return b.String()
-}
-
-func formatRecall(query string, hits []Hit) string {
-	if len(hits) == 0 {
-		return fmt.Sprintf("[Memory] no relevant items for %q.", query)
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "[Memory: %d relevant item(s)]\n", len(hits))
-	for i, h := range hits {
-		fmt.Fprintf(&b, "%d. (%s) %s\n", i+1, hitLabel(h), truncate(stripTagPrefix(h.Text), recallSnippetLen))
-	}
-	return b.String()
-}
-
-func formatRelated(id int, res RelatedResult) string {
-	var b strings.Builder
-	if res.Legacy {
-		fmt.Fprintf(&b, "(#%d predates memory ids: matched by its text, one hop only)\n", id)
-	}
-	if len(res.Hits) == 0 {
-		fmt.Fprintf(&b, "[Memory] nothing related to #%d.", id)
-		return b.String()
-	}
-	fmt.Fprintf(&b, "[Memory: %d item(s) related to #%d]\n", len(res.Hits), id)
-	for i, h := range res.Hits {
-		fmt.Fprintf(&b, "%d. (%s) [score %.3f] %s", i+1, hitLabel(h.Hit), h.Score, truncate(stripTagPrefix(h.Text), recallSnippetLen))
-		if len(h.Via) > 0 {
-			via := make([]string, len(h.Via))
-			for j, d := range h.Via {
-				via[j] = fmt.Sprintf("#%d", d)
-			}
-			fmt.Fprintf(&b, " — via %s", strings.Join(via, ", "))
-		}
-		if h.Support > 1 {
-			fmt.Fprintf(&b, " (%d paths)", h.Support)
-		}
-		b.WriteString("\n")
-	}
-	return b.String()
-}
-
-func formatForgetRefusal(query string, res ForgetResult) string {
-	var b strings.Builder
-	if len(res.Candidates) == 0 {
-		fmt.Fprintf(&b, "Nothing forgotten — %s for %q.", res.Refused, query)
-		return b.String()
-	}
-	fmt.Fprintf(&b, "Refusing to forget — %s.\nCandidates (retry with id):\n", res.Refused)
-	for _, h := range res.Candidates {
-		fmt.Fprintf(&b, "  %s [score %.2f] %s\n", hitLabel(h), h.Score, truncate(stripTagPrefix(h.Text), forgetSnippetLen))
-	}
-	return b.String()
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode"
 
 	graphann "github.com/graphann/graphann-client-go"
@@ -68,8 +69,10 @@ var defaultQueryOpts = queryOpts{Collapse: true, MinScore: recallMinScore}
 
 // Hit is one search result with its document coordinates decoded.
 type Hit struct {
+	Created    time.Time
 	ChunkID    string
 	Text       string
+	Scope      string
 	Score      float64
 	DocID      int
 	ChunkIndex int
@@ -278,6 +281,24 @@ func (m *Memory) Forget(ctx context.Context, q string, id *int) (ForgetResult, e
 	return m.deleteDoc(ctx, top)
 }
 
+// Get returns the full text of the memory with document id id.
+func (m *Memory) Get(ctx context.Context, id int) (Hit, error) {
+	if err := m.Ensure(ctx); err != nil {
+		return Hit{}, fmt.Errorf("bootstrap: %w", err)
+	}
+	if id < 0 {
+		return Hit{}, fmt.Errorf("no memory with document id %d", id)
+	}
+	doc, err := m.Client.GetDocument(ctx, m.TenantID, m.IndexID, id)
+	if errors.Is(err, graphann.ErrNotFound) || (err == nil && (doc == nil || len(doc.Chunks) == 0)) {
+		return Hit{}, fmt.Errorf("no memory with document id %d", id)
+	}
+	if err != nil {
+		return Hit{}, fmt.Errorf("get: lookup failed: %w", err)
+	}
+	return Hit{DocID: id, HasDoc: true, Text: joinChunks(doc.Chunks)}, nil
+}
+
 func (m *Memory) forgetByID(ctx context.Context, id int) (ForgetResult, error) {
 	doc, err := m.Client.GetDocument(ctx, m.TenantID, m.IndexID, id)
 	if errors.Is(err, graphann.ErrNotFound) {
@@ -323,7 +344,7 @@ func (m *Memory) ListRecent(ctx context.Context, k int) (items []RecentItem, tot
 		if derr != nil || doc == nil || len(doc.Chunks) == 0 {
 			continue // deleted or transient: keep walking
 		}
-		items = append(items, RecentItem{DocID: id, Text: stripTagPrefix(joinChunks(doc.Chunks))})
+		items = append(items, RecentItem{DocID: id, Text: joinChunks(doc.Chunks)})
 	}
 	return items, stats.Documents, nil
 }

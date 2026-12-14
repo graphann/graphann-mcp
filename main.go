@@ -98,12 +98,14 @@ func main() {
 		Version: version,
 	}, nil)
 
-	registerStore(server, mem)
-	registerSearch(server, mem)
-	registerRecall(server, mem)
-	registerForget(server, mem)
-	registerListRecent(server, mem)
-	registerRelated(server, mem)
+	f := newFormatter(mem.IndexSlug, randomNonce)
+	registerStore(server, mem, f)
+	registerSearch(server, mem, f)
+	registerRecall(server, mem, f)
+	registerForget(server, mem, f)
+	registerListRecent(server, mem, f)
+	registerRelated(server, mem, f)
+	registerGet(server, mem, f)
 
 	if err := server.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
 		log.Fatalf("server exited: %v", err)

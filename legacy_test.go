@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -14,18 +15,19 @@ type legacyDoc struct {
 	ext   string // empty for documents written before external ids
 	text  string // stored chunk text, prefix included
 	body  string // text an agent must see
+	meta  string // kind, tags and source an agent must see
 	score float32
 }
 
 // legacyCorpus is indexed by document id.
 var legacyCorpus = []legacyDoc{
-	{"mem_aaa", "[kind:preference tags:go,infra source:chat] Prefer tabs over spaces", "Prefer tabs over spaces", 0.90},
-	{"mem_bbb", "[kind:decision] Use ArgoCD for deploys", "Use ArgoCD for deploys", 0.80},
-	{"mem_ccc", "[tags:db] Postgres for billing", "Postgres for billing", 0.70},
-	{"mem_ddd", "[source:docs/readme.md] Docs live in the readme", "Docs live in the readme", 0.60},
-	{"", "[kind:fact tags:k8s source:chat] Cluster runs Talos", "Cluster runs Talos", 0.50},
-	{"", "plain note without prefix", "plain note without prefix", 0.40},
-	{"", "[kind:todo] Rotate keys", "Rotate keys", 0.38},
+	{"mem_aaa", "[kind:preference tags:go,infra source:chat] Prefer tabs over spaces", "Prefer tabs over spaces", "kind:preference tags:go,infra source:chat", 0.90},
+	{"mem_bbb", "[kind:decision] Use ArgoCD for deploys", "Use ArgoCD for deploys", "kind:decision", 0.80},
+	{"mem_ccc", "[tags:db] Postgres for billing", "Postgres for billing", "tags:db", 0.70},
+	{"mem_ddd", "[source:docs/readme.md] Docs live in the readme", "Docs live in the readme", "source:docs/readme.md", 0.60},
+	{"", "[kind:fact tags:k8s source:chat] Cluster runs Talos", "Cluster runs Talos", "kind:fact tags:k8s source:chat", 0.50},
+	{"", "plain note without prefix", "plain note without prefix", "", 0.40},
+	{"", "[kind:todo] Rotate keys", "Rotate keys", "kind:todo", 0.38},
 }
 
 const (
@@ -36,6 +38,20 @@ const (
 	legacyDocLowest = 6
 	legacyMarker    = "predates memory ids: matched by its text, one hop only"
 )
+
+// legacyLine is the line an agent sees for a legacy document; score is shown when scored is set.
+func legacyLine(i int, scored bool) string {
+	d := legacyCorpus[i]
+	segs := ""
+	if scored {
+		segs = fmt.Sprintf("score:%.3f ", d.score)
+	}
+	segs += "scope:project date:undated"
+	if d.meta != "" {
+		segs += " " + d.meta
+	}
+	return fmt.Sprintf("(#%d) [%s] %s", i, segs, d.body)
+}
 
 func seedLegacy(f *fakeAPI) {
 	for _, d := range legacyCorpus {
@@ -133,21 +149,23 @@ func TestLegacyQuery_KeepsRawPrefixAndStableIDs(t *testing.T) {
 func TestLegacyTools_ReadBackBothShapes(t *testing.T) {
 	h := newHarness(t, seedLegacy)
 
-	t.Run("recall strips prefixes and honours the floor", func(t *testing.T) {
+	t.Run("recall shows undated and the kind, and honours the floor", func(t *testing.T) {
 		res, err := h.call(t, toolRecall, map[string]any{"query": "anything", "k": len(legacyCorpus)})
 		if err != nil || res.IsError {
 			t.Fatalf("recall: err=%v res=%+v", err, res)
 		}
 		text := resultText(t, res)
 		for i, d := range legacyCorpus {
-			line := "(#" + strconv.Itoa(i) + ") " + d.body
+			line := legacyLine(i, false)
 			present := d.score >= recallMinScore
 			if got := strings.Contains(text, line); got != present {
 				t.Errorf("doc %d line %q present = %v, want %v\n%s", i, line, got, present, text)
 			}
 		}
-		if strings.Contains(text, "kind:") || strings.Contains(text, "tags:") || strings.Contains(text, "source:") {
-			t.Errorf("recall leaks the tag prefix:\n%s", text)
+		for _, d := range legacyCorpus {
+			if d.text != d.body && strings.Contains(text, d.text) {
+				t.Errorf("recall shows the raw tag prefix of %q:\n%s", d.text, text)
+			}
 		}
 	})
 
@@ -157,15 +175,15 @@ func TestLegacyTools_ReadBackBothShapes(t *testing.T) {
 			t.Fatalf("search: err=%v res=%+v", err, res)
 		}
 		text := resultText(t, res)
-		for i, d := range legacyCorpus {
-			want := d.body + "\n   id: #" + strconv.Itoa(i)
+		for i := range legacyCorpus {
+			want := legacyLine(i, true) + "\n"
 			if !strings.Contains(text, want) {
 				t.Errorf("search output missing %q\n%s", want, text)
 			}
 		}
 	})
 
-	t.Run("list_recent walks ids downward and strips prefixes", func(t *testing.T) {
+	t.Run("list_recent walks ids downward and shows the kind", func(t *testing.T) {
 		res, err := h.call(t, toolListRecent, nil)
 		if err != nil || res.IsError {
 			t.Fatalf("list_recent: err=%v res=%+v", err, res)
@@ -173,15 +191,15 @@ func TestLegacyTools_ReadBackBothShapes(t *testing.T) {
 		text := resultText(t, res)
 		prev := -1
 		for i := len(legacyCorpus) - 1; i >= 0; i-- {
-			line := "(#" + strconv.Itoa(i) + ") " + legacyCorpus[i].body + "\n"
+			line := legacyLine(i, false) + "\n"
 			pos := strings.Index(text, line)
 			if pos < 0 || pos < prev {
 				t.Errorf("line %q at %d, want after %d\n%s", line, pos, prev, text)
 			}
 			prev = pos
 		}
-		if strings.Contains(text, "kind:") {
-			t.Errorf("list_recent leaks the tag prefix:\n%s", text)
+		if strings.Contains(text, legacyCorpus[0].text) {
+			t.Errorf("list_recent shows the raw tag prefix:\n%s", text)
 		}
 	})
 }
@@ -200,7 +218,7 @@ func TestLegacyRelated(t *testing.T) {
 		if got := lastSearch(t, h.fake).RelatedTo; got != legacyCorpus[legacyDocFull].ext {
 			t.Errorf("related_to = %q, want %q", got, legacyCorpus[legacyDocFull].ext)
 		}
-		if !strings.Contains(text, "(#1) [score 0.800] Use ArgoCD for deploys") || strings.Contains(text, "(#0)") {
+		if !strings.Contains(text, "(#1) [score:0.800 scope:project date:undated kind:decision] Use ArgoCD for deploys") || strings.Contains(text, "(#0)") {
 			t.Errorf("want neighbours without the source:\n%s", text)
 		}
 	})
@@ -225,7 +243,7 @@ func TestLegacyRelated(t *testing.T) {
 		if strings.Contains(text, "Cluster runs Talos") {
 			t.Errorf("source memory returned as related to itself:\n%s", text)
 		}
-		if !strings.Contains(text, "(#0) [score 0.900] Prefer tabs over spaces") || strings.Contains(text, "via") {
+		if !strings.Contains(text, "(#0) [score:0.900 scope:project date:undated kind:preference tags:go,infra source:chat] Prefer tabs over spaces") || strings.Contains(text, "via") {
 			t.Errorf("want one-hop neighbours without paths:\n%s", text)
 		}
 	})
@@ -254,7 +272,7 @@ func TestLegacyForgetByID(t *testing.T) {
 				t.Fatalf("forget: err=%v res=%+v", err, res)
 			}
 			text := resultText(t, res)
-			if !strings.Contains(text, "Forgot memory #"+strconv.Itoa(id)+" (1 chunk(s)):\n  "+legacyCorpus[id].body) {
+			if !strings.Contains(text, "Forgot memory #"+strconv.Itoa(id)+" (1 chunk(s)):\n") || !strings.Contains(text, legacyLine(id, false)+"\n") {
 				t.Errorf("forget output = %q", text)
 			}
 			if !h.fake.docs[id].deleted || liveDocs(h.fake) != len(legacyCorpus)-1 {

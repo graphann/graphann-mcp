@@ -119,3 +119,30 @@ var tagPrefixRe = regexp.MustCompile(`^\[(?:kind:[^\s\]]+|tags:[^\s\]]+|source:[
 func stripTagPrefix(s string) string {
 	return tagPrefixRe.ReplaceAllString(s, "")
 }
+
+// parseMemoryText splits stored text into the kind, tags and source that
+// encodeMemoryText put in its prefix, and the body that follows it.
+func parseMemoryText(s string) (kind string, tags []string, source, body string) {
+	prefix := tagPrefixRe.FindString(s)
+	body = s[len(prefix):]
+	rest := strings.TrimSuffix(strings.TrimPrefix(prefix, "["), "] ")
+	for rest != "" {
+		key, val, _ := strings.Cut(rest, ":")
+		if key == "source" {
+			// Source is the last segment and may contain spaces.
+			source = val
+			break
+		}
+		field, tail, _ := strings.Cut(val, " ")
+		rest = tail
+		switch key {
+		case "kind":
+			if kind == "" {
+				kind = field
+			}
+		case "tags":
+			tags = append(tags, strings.Split(field, ",")...)
+		}
+	}
+	return kind, tags, source, body
+}

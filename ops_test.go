@@ -198,7 +198,7 @@ func TestListRecentSkipsDeleted(t *testing.T) {
 	}
 	f.docs[2].deleted = true
 	items, total, err := m.ListRecent(context.Background(), 5)
-	if err != nil || total != 3 || len(items) != 2 || items[0].Text != "two" || items[1].Text != "one" {
+	if err != nil || total != 3 || len(items) != 2 || items[0].Text != "two" || items[1].Text != "[kind:fact] one" {
 		t.Fatalf("items=%+v total=%d err=%v", items, total, err)
 	}
 }
@@ -363,13 +363,20 @@ func TestRelatedWalkRetriesWithoutNoveltyOnASmallIndex(t *testing.T) {
 
 func TestFormatRelated(t *testing.T) {
 	hit := func(doc int, text string) Hit { return Hit{DocID: doc, HasDoc: true, Text: text, Score: 0.8} }
-	walked := formatRelated(3, RelatedResult{Hits: []RelatedHit{{Hit: hit(7, "backups run nightly"), Via: []int{5}, Support: 2}}})
+	f := newFormatter("proj", counterNonce())
+	walked, err := f.related(3, RelatedResult{Hits: []RelatedHit{{Hit: hit(7, "backups run nightly"), Via: []int{5}, Support: 2}}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, want := range []string{"related to #3", "(#7)", "backups run nightly", "via #5", "(2 paths)"} {
 		if !strings.Contains(walked, want) {
 			t.Fatalf("walk output %q lacks %q", walked, want)
 		}
 	}
-	legacy := formatRelated(3, RelatedResult{Legacy: true})
+	legacy, err := f.related(3, RelatedResult{Legacy: true})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !strings.Contains(legacy, "predates memory ids") || !strings.Contains(legacy, "nothing related to #3") {
 		t.Fatalf("legacy output = %q", legacy)
 	}
