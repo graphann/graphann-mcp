@@ -320,7 +320,7 @@ The run used `GRAPHANN_EVALSET_PART=all`, so it printed dev and holdout in one i
 | holdout | `RECALL (tools)` | 0.750 | 1 | 0.838 | 0.861 |
 
 On the holdout part, recall lost the expected memory of answered query `q16` (rerank -9.3512, below the floor of -8.94). Recall returned 9 of 12 unanswered holdout queries.
-The test `TestEvalSet` now fails on the dev part: junk 0.750 is above 0.25.
+At that time `TestEvalSet` failed on the dev part, because junk 0.750 was above the target of 0.25. Round 3 replaced that check with a regression guard (see below).
 
 ### Time cost of the rerank request
 
@@ -395,7 +395,7 @@ Decision: step 1 gave a junk above 0.25, so round 2 implements no gate and recor
 - The per-result gates of round 1 stay where the journal kept them: dense floor 0.75 (trial 05) and rerank floor -8.94 (trial 07).
 - The weak-match label is gone. Measured on dev with the final rule, it marked 14 of 18 answered queries and all 9 passing unanswered queries. The limit was 6 of 18.
 - Recall still shows the dense score of each result and the message for a rejected query.
-- The live canary of `TestEvalSet` stays. It fails on dev today, because junk is 0.750.
+- The live check of `TestEvalSet` stays. Round 3 set it to the level that recall reached (see below).
 
 The rerank gate of trial 07 costs about 80 ms per recall. It also lost one answered query of the first holdout part in round 1.
 The journal kept it because it lowered junk from 0.9167 to 0.75 and kept the guards on dev and on the 32-query set. Removing it is a design choice for the coordinator.
@@ -427,3 +427,34 @@ The server caches repeated queries, so the second row is a warm repeat. The rera
 - A rule on the query does not help on these two sets. The answered queries with the lowest scores sit at or below the scores of most unanswered ones.
 - An answered query scores a dense 0.7701 and a rerank -7.5737 at the lowest. Unanswered dev queries reach 0.8433 and -0.3701.
 - The rerank order gave the best MRR@5 in the `holdout2` run (0.974 against 0.921). Trial 09 (order by rerank score) did not run, because no gate exists to build on.
+
+### Round 3: live check and rerank order (GRAPH-417)
+
+Operator decision of 2026-12-14: land the rerank floors, set the live check to the level reached, then test the rerank order.
+
+#### Live check
+
+The first target of 0.25 was not reachable. `TestEvalSet` on the dev part now fails if junk is above 0.80 or if recall loses an answered query.
+These levels are what recall reached on 2026-12-14. They guard against a regression and are not a target.
+One live dev run with the code of the branch gave junk 0.7500, lost 0 and dev MRR@5 0.8009. The check passed.
+
+#### Trial 09: order the results by rerank score
+
+Mutation: recall returns the passing results in rerank order, highest first, when every result has a rerank score. Equal scores keep the dense order. Without rerank scores the order is dense.
+The journal calls this trial 08, because round 2 recorded none. The journal cannot keep it on the metric, because a reorder cannot change junk.
+Rule fixed before the trial: keep the order if junk and lost stay the same, `guard32_mrr` stays at 0.980 or more, and `dev_mrr` rises by at least 0.02 over trial 07 (0.8009, so 0.8209 or more).
+
+| id | mutation | class | junk | lost | dev_mrr | guard32_mrr | verdict |
+|----|----------|-------|------|------|---------|-------------|---------|
+| 09 | order the passing results by rerank score | rerank-order | 0.7500 | 0 | 0.7981 | 0.9300 | revert |
+
+`dev_mrr` fell by 0.0028 and `guard32_mrr` fell by 0.050. The journal also reverts it, on the guard. The code is reverted, and no feat commit exists.
+Observation only, not a basis for a decision: in the `holdout2` run, the plain rerank configuration scored MRR@5 0.974 against 0.921 for the dense order. That run is not repeated.
+
+#### Final state
+
+Recall does one search with rerank on. It keeps a result with a dense score of 0.75 or more and a rerank score of -8.94 or more, in dense order, and it shows the dense score of each result.
+It costs about 80 to 90 ms more than a warm dense search, and 92 ms at the median on `holdout2`. A server without rerank scores gets the dense rule alone.
+The live check guards junk 0.80 and 0 lost answers, which is the level reached (junk 0.75 on dev, 0.786 on `holdout2`).
+Unanswered queries still get a result, for 9 of 12 dev queries and 11 of 14 `holdout2` queries.
+Scores cannot solve this on these sets, because the answered queries with the lowest scores sit at or below the scores of most unanswered ones, and a rule on the query did not help (round 2).
