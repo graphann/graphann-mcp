@@ -760,3 +760,332 @@ func TestAnalyseSignals(t *testing.T) {
 		t.Errorf("cross-project query q04 must not survive the best strict rule:\n%s", out)
 	}
 }
+
+// Joint gate measurement (GRAPH-417, round 2). Runs only with GRAPHANN_EVALGATE=1. It measures;
+// it changes no production code.
+
+const (
+	evalGateEnv = "GRAPHANN_EVALGATE"
+	// gateFetchK is the list length of the one search per query. It equals the production fetch of k=5.
+	gateFetchK              = 5 * oversample
+	gateSetDev              = "dev"
+	gateSet32               = "guard32"
+	gateKindAnd, gateKindOr = "and", "or"
+)
+
+// gatePoint is the outcome of one query: the best dense and rerank score of its results.
+type gatePoint struct {
+	set, id, text string
+	ranks         string
+	dense, rerank float64
+	answered      bool
+}
+
+// gateRule is a query-level rule: a query passes when its scores reach the thresholds.
+type gateRule struct {
+	kind    string
+	a, b    float64 // dense and rerank thresholds; +Inf switches a score off
+	junkDev int
+	junk32  int
+}
+
+// name labels the rule family; an infinite threshold switches that score off.
+func (r gateRule) name() string {
+	switch {
+	case r.kind == gateKindOr && math.IsInf(r.b, 1):
+		return "dense-only"
+	case r.kind == gateKindOr && math.IsInf(r.a, 1):
+		return "rerank-only"
+	}
+	return r.kind
+}
+
+func (r gateRule) passes(p gatePoint) bool {
+	switch r.kind {
+	case gateKindAnd:
+		return p.dense >= r.a && p.rerank >= r.b
+	default:
+		return p.dense >= r.a || p.rerank >= r.b
+	}
+}
+
+// score counts the unanswered queries that pass and the answered queries that fail.
+func (r gateRule) score(pts []gatePoint) (junkDev, junk32, lost int) {
+	for _, p := range pts {
+		switch {
+		case p.answered && !r.passes(p):
+			lost++
+		case !p.answered && r.passes(p) && p.set == gateSetDev:
+			junkDev++
+		case !p.answered && r.passes(p):
+			junk32++
+		}
+	}
+	return junkDev, junk32, lost
+}
+
+// bestGateRules returns, for each rule family, the rule with the fewest passing unanswered queries
+// among the rules that reject no answered query. Thresholds sit on the weakest answered query.
+func bestGateRules(pts []gatePoint) []gateRule {
+	minD, minR := math.Inf(1), math.Inf(1)
+	for _, p := range pts {
+		if p.answered {
+			minD, minR = math.Min(minD, p.dense), math.Min(minR, p.rerank)
+		}
+	}
+	inf := math.Inf(1)
+	rules := []gateRule{
+		{kind: gateKindOr, a: minD, b: inf}, // dense only: the rerank part never fires
+		{kind: gateKindOr, a: inf, b: minR}, // rerank only
+		{kind: gateKindAnd, a: minD, b: minR},
+	}
+	best := gateRule{kind: gateKindOr, a: math.Inf(-1), b: inf}
+	bestN := -1
+	for _, c := range append([]float64{inf}, answeredValues(pts, func(p gatePoint) float64 { return p.dense })...) {
+		b := inf
+		for _, p := range pts {
+			if p.answered && p.dense < c {
+				b = math.Min(b, p.rerank)
+			}
+		}
+		r := gateRule{kind: gateKindOr, a: c, b: b}
+		if d, s, _ := r.score(pts); bestN < 0 || d+s < bestN {
+			best, bestN = r, d+s
+		}
+	}
+	rules = append(rules, best)
+	for i := range rules {
+		rules[i].junkDev, rules[i].junk32, _ = rules[i].score(pts)
+	}
+	return rules
+}
+
+func answeredValues(pts []gatePoint, f func(gatePoint) float64) []float64 {
+	var out []float64
+	for _, p := range pts {
+		if p.answered {
+			out = append(out, f(p))
+		}
+	}
+	return out
+}
+
+// midpoint places a threshold halfway between the weakest answered value and the highest
+// unanswered value below it. It returns the weakest value itself if no unanswered value lies below.
+func midpoint(weakest float64, pts []gatePoint, f func(gatePoint) float64) (mid, nearestRejected float64) {
+	nearestRejected = math.Inf(-1)
+	for _, p := range pts {
+		if v := f(p); !p.answered && v < weakest {
+			nearestRejected = math.Max(nearestRejected, v)
+		}
+	}
+	if math.IsInf(nearestRejected, -1) || math.IsInf(weakest, 0) {
+		return weakest, nearestRejected
+	}
+	return (weakest + nearestRejected) / 2, nearestRejected
+}
+
+// nearestAnswered lists the answered queries closest above the threshold.
+func nearestAnswered(pts []gatePoint, thr float64, f func(gatePoint) float64, n int) []string {
+	var near []gatePoint
+	for _, p := range pts {
+		if p.answered && f(p) >= thr {
+			near = append(near, p)
+		}
+	}
+	sort.Slice(near, func(i, j int) bool { return f(near[i]) < f(near[j]) })
+	var out []string
+	for _, p := range near[:min(n, len(near))] {
+		out = append(out, fmt.Sprintf("%s/%s=%.4f(margin %.4f)", p.set, p.id, f(p), f(p)-thr))
+	}
+	return out
+}
+
+func gateLines(pts []gatePoint) []string {
+	var lines []string
+	dense := func(p gatePoint) float64 { return p.dense }
+	rerank := func(p gatePoint) float64 { return p.rerank }
+	for _, r := range bestGateRules(pts) {
+		jd, j32, lost := r.score(pts)
+		lines = append(lines, fmt.Sprintf("GATE rule kind=%s dense>=%.4f rerank>=%.4f dev_junk=%d/12 guard32_junk=%d/4 answered_rejected=%d", r.name(), r.a, r.b, jd, j32, lost))
+		if !math.IsInf(r.a, 0) {
+			mid, rej := midpoint(r.a, pts, dense)
+			lines = append(lines, fmt.Sprintf("GATE margin kind=%s dense weakest_answered=%.4f nearest_rejected_unanswered=%.4f midpoint=%.4f nearest_answered=%v", r.name(), r.a, rej, mid, nearestAnswered(pts, mid, dense, 3)))
+		}
+		if !math.IsInf(r.b, 0) {
+			mid, rej := midpoint(r.b, pts, rerank)
+			lines = append(lines, fmt.Sprintf("GATE margin kind=%s rerank weakest_answered=%.4f nearest_rejected_unanswered=%.4f midpoint=%.4f nearest_answered=%v", r.name(), r.b, rej, mid, nearestAnswered(pts, mid, rerank, 3)))
+		}
+	}
+	return lines
+}
+
+// gatePointOf reduces the results of one search to the best scores and the rank of each expected key.
+func gatePointOf(set string, id, text string, hits []setHit, keyOf map[int]string, want []string) (gatePoint, error) {
+	p := gatePoint{set: set, id: id, text: text, answered: len(want) > 0, dense: math.Inf(-1), rerank: math.Inf(-1)}
+	if len(hits) == 0 {
+		return p, fmt.Errorf("query %s returned no result", id)
+	}
+	byDense := append([]setHit(nil), hits...)
+	sort.SliceStable(byDense, func(i, j int) bool { return byDense[i].Score > byDense[j].Score })
+	for _, h := range hits {
+		if !h.hasRerank {
+			return p, fmt.Errorf("query %s: result without a rerank score", id)
+		}
+		p.dense, p.rerank = math.Max(p.dense, h.Score), math.Max(p.rerank, h.rerank)
+	}
+	rank := func(list []setHit, key string) int {
+		for i, h := range list {
+			if h.HasDoc && keyOf[h.DocID] == key {
+				return i + 1
+			}
+		}
+		return 0
+	}
+	var parts []string
+	for _, w := range want {
+		parts = append(parts, fmt.Sprintf("%s:dense#%d/rerank#%d", w, rank(byDense, w), rank(hits, w)))
+	}
+	p.ranks = strings.Join(parts, ",")
+	return p, nil
+}
+
+func TestEvalGate(t *testing.T) {
+	if os.Getenv(evalGateEnv) == "" {
+		t.Skip("set GRAPHANN_EVALGATE=1 to run the live gate measurement")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), evalSetTimeout)
+	t.Cleanup(cancel)
+	sdk, err := graphann.NewClient(graphann.WithBaseURL(envOr("GRAPHANN_URL", defaultGraphANNURL)), graphann.WithRetryPolicy(evalRetry()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	slug := fmt.Sprintf("%s%d", evalTenantPrefix, time.Now().UnixNano())
+	mems := map[string]*Memory{
+		projectPay: NewMemory(sdk, slug, evalSetIndexPrefix+projectPay),
+		projectApp: NewMemory(sdk, slug, evalSetIndexPrefix+projectApp),
+	}
+	guard := NewMemory(sdk, slug, "corpus")
+	err = mems[projectPay].Ensure(ctx)
+	registerTenantCleanup(ctx, t, sdk, slug, mems[projectPay])
+	if err != nil {
+		t.Fatalf("ensure %s: %v (tenant %q may exist)", projectPay, err, slug)
+	}
+	if err := mems[projectApp].Ensure(ctx); err != nil {
+		t.Fatalf("ensure %s: %v", projectApp, err)
+	}
+	if err := guard.Ensure(ctx); err != nil {
+		t.Fatalf("ensure corpus: %v", err)
+	}
+
+	keyOf := map[string]map[int]string{projectPay: {}, projectApp: {}}
+	for _, sm := range evalSetMemories {
+		res, err := mems[sm.project].Store(ctx, sm.args)
+		if err != nil || res.Duplicate != nil {
+			t.Fatalf("store %s: duplicate=%v err=%v", sm.key, res.Duplicate != nil, err)
+		}
+		keyOf[sm.project][len(keyOf[sm.project])] = sm.key
+	}
+	guardKey := map[int]string{}
+	for i, e := range evalCorpus {
+		res, err := guard.Store(ctx, e.args)
+		if err != nil || res.Duplicate != nil {
+			t.Fatalf("store %s: duplicate=%v err=%v", e.key, res.Duplicate != nil, err)
+		}
+		guardKey[i] = e.key
+	}
+
+	search := func(m *Memory, text string) []setHit {
+		hits, err := fetchList(ctx, m, text, gateFetchK, func(r *graphann.SearchRequest) { r.Rerank = true })
+		if err != nil {
+			t.Fatalf("search %q: %v", text, err)
+		}
+		return hits
+	}
+	var pts []gatePoint
+	for _, q := range queriesForPart(partDev) {
+		p, err := gatePointOf(gateSetDev, q.id, q.text, search(mems[q.project], q.text), keyOf[q.project], q.want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pts = append(pts, p)
+	}
+	for i, q := range evalQueries {
+		want := []string(nil)
+		if q.want != "" {
+			want = append(want, q.want)
+		}
+		if q.also != "" {
+			want = append(want, q.also)
+		}
+		p, err := gatePointOf(gateSet32, fmt.Sprintf("g%02d", i+1), q.q, search(guard, q.q), guardKey, want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pts = append(pts, p)
+	}
+	for _, p := range pts {
+		fmt.Printf("GATE point set=%s id=%s answered=%t dense=%.4f rerank=%.4f ranks=%s text=%q\n", p.set, p.id, p.answered, p.dense, p.rerank, p.ranks, p.text)
+	}
+	printLines(gateLines(pts))
+}
+
+func TestBestGateRules(t *testing.T) {
+	pt := func(set string, d, r float64, answered bool) gatePoint {
+		return gatePoint{set: set, id: "x", dense: d, rerank: r, answered: answered}
+	}
+	pts := []gatePoint{
+		pt(gateSetDev, 0.90, -1, true),
+		pt(gateSetDev, 0.70, 3, true),   // weak dense, strong rerank
+		pt(gateSetDev, 0.80, -9, false), // passes dense 0.70 only
+		pt(gateSetDev, 0.60, 4, false),  // passes rerank >= -1 only
+		pt(gateSet32, 0.50, -8, false),  // fails every rule
+	}
+	byName := map[string]gateRule{}
+	for _, r := range bestGateRules(pts) {
+		byName[r.name()] = r
+		if _, _, lost := r.score(pts); lost != 0 {
+			t.Errorf("rule %s rejects %d answered queries", r.name(), lost)
+		}
+	}
+	tests := []struct {
+		name         string
+		junkDev, j32 int
+	}{
+		{"dense-only", 1, 0},
+		{"rerank-only", 1, 0},
+		{"and", 0, 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r, ok := byName[tc.name]
+			if !ok {
+				t.Fatalf("no %s rule in %v", tc.name, byName)
+			}
+			if r.junkDev != tc.junkDev || r.junk32 != tc.j32 {
+				t.Errorf("junk = %d/%d, want %d/%d", r.junkDev, r.junk32, tc.junkDev, tc.j32)
+			}
+		})
+	}
+}
+
+func TestMidpoint(t *testing.T) {
+	pts := []gatePoint{{dense: 0.5}, {dense: 0.7}, {dense: 0.9, answered: true}}
+	dense := func(p gatePoint) float64 { return p.dense }
+	tests := []struct {
+		name             string
+		weakest, wantMid float64
+		wantNearest      float64
+	}{
+		{"between the weakest answered and the nearest rejected", 0.9, 0.8, 0.7},
+		{"no rejected value below keeps the weakest value", 0.4, 0.4, math.Inf(-1)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mid, near := midpoint(tc.weakest, pts, dense)
+			if math.Abs(mid-tc.wantMid) > 1e-9 || near != tc.wantNearest {
+				t.Errorf("midpoint = %v, nearest = %v, want %v and %v", mid, near, tc.wantMid, tc.wantNearest)
+			}
+		})
+	}
+}
