@@ -38,10 +38,12 @@ const devVersion = "dev"
 // not set. Matches the production instance on the internal network.
 const defaultGraphANNURL = "http://10.0.1.21:38888"
 
-// Environment variables that set the recall thresholds. A flag overrides its variable.
+// Environment variables that set the recall threshold. A flag overrides its variable.
 const (
-	recallMinScoreEnv  = "GRAPHANN_RECALL_MIN_SCORE"
-	recallMinRerankEnv = "GRAPHANN_RECALL_MIN_RERANK"
+	recallMinScoreEnv = "GRAPHANN_RECALL_MIN_SCORE"
+	// recallMinRerankEnv and recallMinRerankFlag name the retired rerank floor. They only trigger a warning.
+	recallMinRerankEnv  = "GRAPHANN_RECALL_MIN_RERANK"
+	recallMinRerankFlag = "recall-min-rerank"
 )
 
 // storeMetadataEnv turns on metadata mode for memory_store. A flag overrides it.
@@ -71,20 +73,15 @@ func registerStoreFlag(fs *flag.FlagSet, env bool) func() bool {
 // value that is not a finite number is an error.
 func recallConfigFromEnv(getenv func(string) string) (recallConfig, error) {
 	rc := defaultRecallConfig()
-	for _, f := range []struct {
-		dst *float64
-		key string
-	}{{&rc.MinScore, recallMinScoreEnv}, {&rc.MinRerank, recallMinRerankEnv}} {
-		raw := strings.TrimSpace(getenv(f.key))
-		if raw == "" {
-			continue
-		}
-		v, err := strconv.ParseFloat(raw, 64)
-		if err != nil || !isFinite(v) {
-			return recallConfig{}, fmt.Errorf("%s=%q: want a finite number", f.key, raw)
-		}
-		*f.dst = v
+	raw := strings.TrimSpace(getenv(recallMinScoreEnv))
+	if raw == "" {
+		return rc, nil
 	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil || !isFinite(v) {
+		return recallConfig{}, fmt.Errorf("%s=%q: want a finite number", recallMinScoreEnv, raw)
+	}
+	rc.MinScore = v
 	return rc, nil
 }
 
@@ -92,16 +89,35 @@ func recallConfigFromEnv(getenv func(string) string) (recallConfig, error) {
 // its environment variable. The returned function reads the parsed values.
 func registerRecallFlags(fs *flag.FlagSet, env recallConfig) func() recallConfig {
 	score := fs.Float64("recall-min-score", env.MinScore, "memory_recall dense score floor (or $"+recallMinScoreEnv+")")
-	rerank := fs.Float64("recall-min-rerank", env.MinRerank, "memory_recall rerank score floor (or $"+recallMinRerankEnv+")")
-	return func() recallConfig { return recallConfig{MinScore: *score, MinRerank: *rerank} }
+	// The rerank floor is retired. The flag stays so that an old command line still starts.
+	fs.String(recallMinRerankFlag, "", "retired: memory_recall no longer uses a rerank floor, so this is ignored")
+	return func() recallConfig { return recallConfig{MinScore: *score} }
+}
+
+// retiredRecallWarning returns one log line when the retired rerank environment variable or flag
+// is set, and "" otherwise. A set value is not an error, so an existing config still starts.
+func retiredRecallWarning(getenv func(string) string, fs *flag.FlagSet) string {
+	var used []string
+	if strings.TrimSpace(getenv(recallMinRerankEnv)) != "" {
+		used = append(used, recallMinRerankEnv)
+	}
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == recallMinRerankFlag {
+			used = append(used, "-"+recallMinRerankFlag)
+		}
+	})
+	if len(used) == 0 {
+		return ""
+	}
+	return strings.Join(used, " and ") + " ignored: memory_recall no longer uses a rerank floor"
 }
 
 func isFinite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
 
 // validate rejects a threshold that is not a finite number, which no score can satisfy or fail.
 func (c recallConfig) validate() error {
-	if !isFinite(c.MinScore) || !isFinite(c.MinRerank) {
-		return fmt.Errorf("-recall-min-score=%v -recall-min-rerank=%v: want finite numbers", c.MinScore, c.MinRerank)
+	if !isFinite(c.MinScore) {
+		return fmt.Errorf("-recall-min-score=%v: want a finite number", c.MinScore)
 	}
 	return nil
 }
@@ -152,6 +168,9 @@ func main() {
 	rc := recallFrom()
 	if err := rc.validate(); err != nil {
 		log.Fatalf("recall thresholds: %v", err)
+	}
+	if w := retiredRecallWarning(os.Getenv, flag.CommandLine); w != "" {
+		log.Printf("warning: %s", w)
 	}
 
 	if *showVersion {

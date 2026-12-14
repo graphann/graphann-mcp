@@ -434,34 +434,35 @@ func TestFormatRelated(t *testing.T) {
 	}
 }
 
-func recallResult(id string, score float32, rerank *float32) graphann.SearchResult {
-	return graphann.SearchResult{
-		ID: id, Score: score, RerankScore: rerank,
-		Metadata: map[string]any{"document_id": float64(len(id))},
+func recallResult(id string, score float32) graphann.SearchResult {
+	return graphann.SearchResult{ID: id, Score: score, Metadata: map[string]any{"document_id": float64(len(id))}}
+}
+
+func TestRecallDefaults(t *testing.T) {
+	c := defaultRecallConfig()
+	if c.MinScore != 0.77 {
+		t.Errorf("recall dense floor = %v, want 0.77", c.MinScore)
+	}
+	if o := c.opts(); o.MinScore != c.MinScore || !o.Collapse || !o.SkipReplaced {
+		t.Errorf("opts = %+v, want the dense floor, collapse and the replaced filter", o)
 	}
 }
 
 func TestSelectHitsRecallRule(t *testing.T) {
 	c := defaultRecallConfig()
-	f32 := func(v float64) *float32 { x := float32(v); return &x }
+	low := float32(-20)
 	tests := []struct {
 		name string
 		in   []graphann.SearchResult
 		want []string
 	}{
-		{"dense below the floor is dropped", []graphann.SearchResult{recallResult("a", float32(c.MinScore)-0.01, f32(5))}, nil},
-		{"rerank below the threshold is dropped", []graphann.SearchResult{recallResult("a", 0.9, f32(c.MinRerank-0.5))}, nil},
-		{"both pass", []graphann.SearchResult{recallResult("a", 0.9, f32(0))}, []string{"a"}},
-		{"missing rerank falls back to the dense rule", []graphann.SearchResult{recallResult("a", 0.9, nil)}, []string{"a"}},
-		{"missing rerank never rescues a low dense score", []graphann.SearchResult{recallResult("a", 0.4, nil)}, nil},
-		{"dense exactly at the floor passes", []graphann.SearchResult{recallResult("a", float32(c.MinScore), f32(0))}, []string{"a"}},
-		{"rerank exactly at the threshold passes", []graphann.SearchResult{recallResult("a", 0.9, f32(c.MinRerank))}, []string{"a"}},
-		{"dense order wins over rerank order", []graphann.SearchResult{
-			recallResult("bb", 0.8, f32(4)), recallResult("a", 0.9, f32(1)),
-		}, []string{"a", "bb"}},
+		{"dense below the floor is dropped", []graphann.SearchResult{recallResult("a", float32(c.MinScore)-0.01)}, nil},
+		{"dense above the floor passes", []graphann.SearchResult{recallResult("a", 0.9)}, []string{"a"}},
+		{"a rerank score never drops a result", []graphann.SearchResult{{ID: "a", Score: 0.9, RerankScore: &low, Metadata: map[string]any{"document_id": 1.0}}}, []string{"a"}},
+		{"the server order is kept", []graphann.SearchResult{recallResult("a", 0.9), recallResult("bb", 0.8)}, []string{"a", "bb"}},
 		{"a mix keeps only the passing results", []graphann.SearchResult{
-			recallResult("a", 0.9, f32(1)), recallResult("bb", 0.9, f32(c.MinRerank-1)), recallResult("ccc", 0.5, f32(1)), recallResult("dddd", 0.85, nil),
-		}, []string{"a", "dddd"}},
+			recallResult("a", 0.9), recallResult("bb", 0.5), recallResult("ccc", 0.85),
+		}, []string{"a", "ccc"}},
 		{"no results", nil, nil},
 	}
 	for _, tc := range tests {
@@ -474,14 +475,6 @@ func TestSelectHitsRecallRule(t *testing.T) {
 				t.Errorf("kept %v, want %v", got, tc.want)
 			}
 		})
-	}
-}
-
-func TestSelectHitsIgnoresRerankWithoutRequest(t *testing.T) {
-	low := float32(-20)
-	hits := selectHits(&graphann.SearchResponse{Results: []graphann.SearchResult{recallResult("a", 0.9, &low)}}, 5, defaultQueryOpts)
-	if len(hits) != 1 {
-		t.Errorf("hits = %d, want 1: a rerank score must not drop a result when none was requested", len(hits))
 	}
 }
 

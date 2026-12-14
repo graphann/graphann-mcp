@@ -1125,44 +1125,28 @@ func TestOutputHeaderNamesTheSelectedIndex(t *testing.T) {
 	}
 }
 
-func TestMemoryRecallRerankGate(t *testing.T) {
-	pass, fail := float32(recallMinRerank+1), float32(recallMinRerank-1)
-	seed := func(f *fakeAPI) {
-		seedScored(f, memoryIDPrefix+"a", "alpha strong", 0.9)
-		seedScored(f, memoryIDPrefix+"b", "bravo reranked low", 0.88)
-		seedScored(f, memoryIDPrefix+"c", "charlie reranked high", 0.8)
-		f.reranks["alpha strong"], f.reranks["bravo reranked low"], f.reranks["charlie reranked high"] = pass, fail, pass+3
-	}
-	runToolCases(t, toolRecall, []toolCase{
-		{
-			name:     "a result below the rerank threshold is dropped and the dense order stays",
-			seed:     seed,
-			args:     map[string]any{"query": "tabs"},
-			contains: []string{"[Memory: 2 relevant item(s)]", "1. (#0)", "2. (#2)"},
-			absent:   []string{"bravo"},
-			check: func(t *testing.T, f *fakeAPI) {
-				if !lastSearch(t, f).Rerank {
-					t.Error("recall did not request rerank")
-				}
-			},
+func TestMemoryRecallUsesTheDenseFloorOnly(t *testing.T) {
+	runToolCases(t, toolRecall, []toolCase{{
+		name: "a result below the dense floor is dropped, and the request asks for no rerank",
+		seed: func(f *fakeAPI) {
+			seedScored(f, memoryIDPrefix+"a", "alpha strong", 0.9)
+			seedScored(f, memoryIDPrefix+"b", "bravo weak", 0.4)
+			seedScored(f, memoryIDPrefix+"c", "charlie middling", 0.8)
 		},
-		{
-			name: "a server without rerank scores leaves the dense rule alone",
-			seed: func(f *fakeAPI) {
-				seedScored(f, memoryIDPrefix+"a", "alpha strong", 0.9)
-				seedScored(f, memoryIDPrefix+"b", "bravo weak", 0.4)
-			},
-			args:     map[string]any{"query": "tabs"},
-			contains: []string{"[Memory: 1 relevant item(s)]", "alpha strong"},
-			absent:   []string{"bravo"},
+		args:     map[string]any{"query": "tabs"},
+		contains: []string{"[Memory: 2 relevant item(s)]", "1. (#0)", "2. (#2)"},
+		absent:   []string{"bravo"},
+		check: func(t *testing.T, f *fakeAPI) {
+			if lastSearch(t, f).Rerank {
+				t.Error("recall asked for rerank")
+			}
 		},
-	})
+	}})
 }
 
 func TestOtherToolsKeepTheirRules(t *testing.T) {
 	seed := func(f *fakeAPI) {
 		seedScored(f, memoryIDPrefix+"a", "tabs over spaces", scoreBelowRecall)
-		f.reranks["tabs over spaces"] = -30
 	}
 	noRerank := func(t *testing.T, f *fakeAPI) {
 		t.Helper()
@@ -1224,7 +1208,7 @@ var mixedLines = []struct {
 	{"date:2026-12-10 kind:decision tags:ci,deploy source:chat", "Deploys use ArgoCD", 0.90},
 	{"date:2026-12-01", "[source:foo] bar", 0.85},
 	{"date:undated kind:fact source:chat", "Cluster runs Talos", 0.80},
-	{"date:undated kind:todo", "Rotate keys", 0.78},
+	{"date:undated kind:todo", "Rotate keys", 0.79},
 }
 
 func mixedLine(i int, scored bool) string {
@@ -1241,7 +1225,7 @@ func seedMixed(f *fakeAPI) {
 		metaKeyKind: "decision", metaKeyTags: []any{"ci", "deploy"}, metaKeySource: "chat"}))
 	seedMeta(f, metadataIDPrefix+"m2", "[source:foo] bar", 0.85, metaDoc("2026-12-01T00:00:00Z", nil))
 	seedScored(f, "mem_old", "[kind:fact source:chat] Cluster runs Talos", 0.80)
-	seedScored(f, "", "[kind:todo] Rotate keys", 0.78)
+	seedScored(f, "", "[kind:todo] Rotate keys", 0.79)
 }
 
 func TestMixedIndexReadsBothFormats(t *testing.T) {

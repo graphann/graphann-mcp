@@ -43,13 +43,13 @@ func TestRecallConfigFromEnv(t *testing.T) {
 		want    recallConfig
 		wantErr bool
 	}{
-		{nil, "unset keeps the built-in values", def, false},
-		{map[string]string{recallMinScoreEnv: "  ", recallMinRerankEnv: ""}, "blank is unset", def, false},
-		{map[string]string{recallMinScoreEnv: "0.9", recallMinRerankEnv: "-3.5"}, "both set", recallConfig{MinScore: 0.9, MinRerank: -3.5}, false},
-		{map[string]string{recallMinScoreEnv: " 0.5 "}, "only the score set", recallConfig{MinScore: 0.5, MinRerank: def.MinRerank}, false},
-		{map[string]string{recallMinRerankEnv: "0"}, "zero is a value", recallConfig{MinScore: def.MinScore, MinRerank: 0}, false},
+		{nil, "unset keeps the built-in value", def, false},
+		{map[string]string{recallMinScoreEnv: "  "}, "blank is unset", def, false},
+		{map[string]string{recallMinScoreEnv: " 0.5 "}, "the score set", recallConfig{MinScore: 0.5}, false},
+		{map[string]string{recallMinScoreEnv: "0"}, "zero is a value", recallConfig{MinScore: 0}, false},
+		{map[string]string{recallMinRerankEnv: "-3.5"}, "the retired rerank variable is ignored here", def, false},
 		{map[string]string{recallMinScoreEnv: "high"}, "text is an error", recallConfig{}, true},
-		{map[string]string{recallMinRerankEnv: "NaN"}, "nan is an error", recallConfig{}, true},
+		{map[string]string{recallMinScoreEnv: "NaN"}, "nan is an error", recallConfig{}, true},
 		{map[string]string{recallMinScoreEnv: "+Inf"}, "infinity is an error", recallConfig{}, true},
 	}
 	for _, tc := range tests {
@@ -66,7 +66,7 @@ func TestRecallConfigFromEnv(t *testing.T) {
 }
 
 func TestRecallFlagsOverrideEnv(t *testing.T) {
-	env := recallConfig{MinScore: 0.9, MinRerank: -3}
+	env := recallConfig{MinScore: 0.9}
 	tests := []struct {
 		name    string
 		args    []string
@@ -74,9 +74,9 @@ func TestRecallFlagsOverrideEnv(t *testing.T) {
 		wantErr bool
 	}{
 		{"no flag keeps the environment value", nil, env, false},
-		{"flag wins over the environment", []string{"-recall-min-score", "0.6", "-recall-min-rerank=-7"}, recallConfig{MinScore: 0.6, MinRerank: -7}, false},
-		{"one flag leaves the other from the environment", []string{"-recall-min-rerank=-1"}, recallConfig{MinScore: 0.9, MinRerank: -1}, false},
+		{"flag wins over the environment", []string{"-recall-min-score", "0.6"}, recallConfig{MinScore: 0.6}, false},
 		{"text is a parse error", []string{"-recall-min-score=high"}, recallConfig{}, true},
+		{"the retired rerank flag is still accepted", []string{"-recall-min-rerank=-7"}, env, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -94,6 +94,44 @@ func TestRecallFlagsOverrideEnv(t *testing.T) {
 	}
 }
 
+func TestRetiredRecallSettingsWarn(t *testing.T) {
+	tests := []struct {
+		name string
+		want string
+		env  map[string]string
+		args []string
+	}{
+		{"nothing set, no warning", "", nil, nil},
+		{"a live setting is no warning", "", map[string]string{recallMinScoreEnv: "0.9"}, []string{"-recall-min-score=0.8"}},
+		{"the variable", recallMinRerankEnv, map[string]string{recallMinRerankEnv: "-9"}, nil},
+		{"the flag", "-recall-min-rerank", nil, []string{"-recall-min-rerank", "-9"}},
+		{"both", recallMinRerankEnv + " and -recall-min-rerank", map[string]string{recallMinRerankEnv: "-9"}, []string{"-recall-min-rerank=-9"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := flag.NewFlagSet("test", flag.ContinueOnError)
+			fs.SetOutput(discard{})
+			registerRecallFlags(fs, defaultRecallConfig())
+			if err := fs.Parse(tc.args); err != nil {
+				t.Fatal(err)
+			}
+			got := retiredRecallWarning(func(k string) string { return tc.env[k] }, fs)
+			if tc.want == "" {
+				if got != "" {
+					t.Errorf("warning = %q, want none", got)
+				}
+				return
+			}
+			if !strings.Contains(got, tc.want) || !strings.Contains(got, "ignored") {
+				t.Errorf("warning = %q, want it to name %q and say ignored", got, tc.want)
+			}
+			if strings.Contains(got, "\n") {
+				t.Errorf("warning %q must be one line", got)
+			}
+		})
+	}
+}
+
 // discard drops the usage text of a failed flag parse.
 type discard struct{}
 
@@ -106,9 +144,9 @@ func TestRecallConfigValidate(t *testing.T) {
 		wantErr bool
 	}{
 		{"built-in values", defaultRecallConfig(), false},
-		{"negative values", recallConfig{MinScore: -1, MinRerank: -20}, false},
-		{"nan score", recallConfig{MinScore: nan(), MinRerank: 0}, true},
-		{"infinite rerank", recallConfig{MinScore: 0.5, MinRerank: posInf()}, true},
+		{"negative value", recallConfig{MinScore: -1}, false},
+		{"nan score", recallConfig{MinScore: nan()}, true},
+		{"infinite score", recallConfig{MinScore: posInf()}, true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

@@ -176,10 +176,8 @@ func TestEvalRetrieval(t *testing.T) {
 	for _, floor := range []float64{0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.9} {
 		configs = append(configs, evalConfig{fmt.Sprintf("collapse floor=%.2f", floor), queryOpts{Collapse: true, MinScore: floor}})
 	}
-	for _, x := range []float64{-12, -11, -10, -9, -8.94, -8.5, -8, -7.5, -7, -6.5901, -6, -5, 0} {
-		o := defaultRecallConfig().opts()
-		o.MinRerank = x
-		configs = append(configs, evalConfig{fmt.Sprintf("recall rerank>=%.4f", x), o})
+	for _, floor := range []float64{0.70, 0.72, 0.74, 0.76, 0.77, 0.78, 0.79, 0.80, 0.82} {
+		configs = append(configs, evalConfig{fmt.Sprintf("recall floor=%.2f", floor), queryOpts{Collapse: true, MinScore: floor, SkipReplaced: true}})
 	}
 	for _, c := range configs {
 		mrr, r1, junk, multi, distinct, missed := scoreConfig(t, ctx, m, docKey, c.opts)
@@ -317,6 +315,11 @@ func plainHits(hits []Hit) []setHit {
 // requestRun builds the request inside the test because queryOpts cannot express rerank or
 // the server-side min_score. It uses the same oversample and per-document grouping as Query.
 func requestRun(mut func(*graphann.SearchRequest)) func(context.Context, *Memory, string) ([]setHit, error) {
+	return requestRunN(mut, evalSetK)
+}
+
+// requestRunN is requestRun that keeps up to n results.
+func requestRunN(mut func(*graphann.SearchRequest), n int) func(context.Context, *Memory, string) ([]setHit, error) {
 	return func(ctx context.Context, m *Memory, text string) ([]setHit, error) {
 		req := graphann.SearchRequest{Query: text, K: min(evalSetK*oversample, maxFetchK), GroupBy: graphann.SearchGroupByDocument, MaxPerDoc: 1}
 		mut(&req)
@@ -342,7 +345,7 @@ func requestRun(mut func(*graphann.SearchRequest)) func(context.Context, *Memory
 			}
 			hits = append(hits, h)
 		}
-		return hits[:min(len(hits), evalSetK)], nil
+		return hits[:min(len(hits), n)], nil
 	}
 }
 
@@ -355,18 +358,6 @@ func evalSetConfigs() []setConfig {
 		}},
 		{id: "recall", name: "RECALL (tools)", required: true, run: func(ctx context.Context, m *Memory, text string) ([]setHit, error) {
 			hits, _, err := m.QueryAcross(ctx, text, evalSetK, defaultRecallConfig().opts())
-			return plainHits(hits), err
-		}},
-		{id: "recall-ungated", name: "recall, rerank requested, no rerank floor", required: true, run: func(ctx context.Context, m *Memory, text string) ([]setHit, error) {
-			o := defaultRecallConfig().opts()
-			o.MinRerank = -math.MaxFloat64
-			hits, _, err := m.QueryAcross(ctx, text, evalSetK, o)
-			return plainHits(hits), err
-		}},
-		{id: "recall-dense", name: "recall, dense floor only", required: true, run: func(ctx context.Context, m *Memory, text string) ([]setHit, error) {
-			o := defaultRecallConfig().opts()
-			o.Rerank = false
-			hits, _, err := m.QueryAcross(ctx, text, evalSetK, o)
 			return plainHits(hits), err
 		}},
 		{id: "dense-nofloor", name: "dense, no floor", required: true, run: func(ctx context.Context, m *Memory, text string) ([]setHit, error) {
@@ -802,6 +793,23 @@ func markerLine(ctx context.Context, part, format string, mems map[string]*Memor
 	return fmt.Sprintf("EVALSET %s store=%s replaced-marker-on-hit retired=%d seen=%d", part, format, len(retired), seen), nil
 }
 
+// pairLines prints the dense and rerank score of every result of the unfloored rerank search, so
+// a floor can be tried offline against the same scores.
+func pairLines(part string, qs []setQuery, outs []setOutcome) []string {
+	var lines []string
+	for i, q := range qs {
+		for j, k := range outs[i].keys {
+			sc := outs[i].scores[j]
+			rr := "none"
+			if sc.hasRerank {
+				rr = fmt.Sprintf("%.4f", sc.rerank)
+			}
+			lines = append(lines, fmt.Sprintf("EVALSET %s pair query=%s class=%s want=%s key=%s dense=%.4f rerank=%s", part, q.id, q.class, strings.Join(q.want, "+"), k, sc.dense, rr))
+		}
+	}
+	return lines
+}
+
 // storeSharedSet stores the shared set in the shared index and returns fresh Memory values for the
 // projects, as a restart gives them: a running process learns of a new shared index at its next
 // start. keyOf maps the shared document ids, which are numbered in store order, to memory keys.
@@ -1086,13 +1094,29 @@ func TestEvalSet(t *testing.T) {
 		_, rec := partSubset(p, qs, outcomes["recall"])
 		m := recallMetrics(pq, base, rec)
 		printLines(m.lines(p))
-		for _, id := range []string{"recall", "recall-ungated"} {
+		for _, id := range []string{"recall"} {
 			_, recQ := partSubset(p, qs, outcomes[id])
 			printLines(recallQueryLines(p, id, pq, recQ))
 		}
 		// The thresholds were measured on the prefix format, so the metadata run only prints.
 		if p == partDev && !metadataMode {
 			m.check(t)
+		}
+	}
+	wide := make([]setOutcome, len(qs))
+	for i, q := range qs {
+		hits, err := requestRunN(func(r *graphann.SearchRequest) { r.Rerank = true }, maxFetchK)(ctx, mems[q.project], q.text)
+		if err != nil {
+			t.Fatalf("wide search %s: %v", q.id, err)
+		}
+		wide[i] = scopedOutcome(hits, keyOf[q.project], sharedKeyOf)
+	}
+	for _, p := range reportParts(part) {
+		pq, po := partSubset(p, qs, wide)
+		printLines(pairLines(p, pq, po))
+		_, bo := partSubset(p, qs, outcomes["default-tools"])
+		for i, q := range pq {
+			fmt.Printf("EVALSET %s base-keys query=%s keys=%s\n", p, q.id, strings.Join(bo[i].keys, ","))
 		}
 	}
 	if shared {
@@ -1104,8 +1128,9 @@ func TestEvalSet(t *testing.T) {
 }
 
 const (
-	// recallMaxJunk is the level reached on 2026-12-14 (0.75, plus a margin): a regression guard, not a target.
-	recallMaxJunk = 0.80
+	// recallMaxJunk is the highest dev junk of the three runs at the recall floor (0.833), rounded up to
+	// the next 0.05: a regression guard, not a target. See experiments.md, "Recall floor margins".
+	recallMaxJunk = 0.85
 	// recallMaxLost is the number of answered dev queries that recall may lose; none were lost on 2026-12-14.
 	recallMaxLost = 0
 	msPerSecond   = 1000
@@ -1301,5 +1326,21 @@ func TestScoreStats(t *testing.T) {
 	}
 	if n, _, _, _ := scoreStats(nil); n != 0 {
 		t.Errorf("empty input: n = %d, want 0", n)
+	}
+}
+
+func TestPairLines(t *testing.T) {
+	qs := []setQuery{{id: "q01", class: classParaphrase, want: []string{"a"}}, {id: "q02", class: classNoAnswer}}
+	outs := []setOutcome{
+		{keys: []string{"a", "b"}, scores: []hitScore{{dense: 0.8, rerank: -1.5, hasRerank: true}, {dense: 0.7}}},
+		{},
+	}
+	got := pairLines(partDev, qs, outs)
+	want := []string{
+		"EVALSET dev pair query=q01 class=paraphrase want=a key=a dense=0.8000 rerank=-1.5000",
+		"EVALSET dev pair query=q01 class=paraphrase want=a key=b dense=0.7000 rerank=none",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("lines = %q, want %q", got, want)
 	}
 }
