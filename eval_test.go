@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -13,6 +14,47 @@ import (
 
 // Live retrieval eval against a real GraphANN. Runs only with
 // GRAPHANN_EVAL=1; uses a throwaway tenant and index.
+
+const (
+	evalTenantPrefix = "eval-"
+	// serverTenantPrefix is the prefix the server may put before a tenant slug.
+	serverTenantPrefix = "t_"
+	tenantCleanupLimit = 30 * time.Second
+)
+
+// tenantAdmin is the part of the client that deletes a throwaway tenant.
+type tenantAdmin interface {
+	GetTenant(ctx context.Context, id string) (*graphann.Tenant, error)
+	DeleteTenant(ctx context.Context, id string) (*graphann.DeleteTenantResponse, error)
+}
+
+// deleteTenantOnCleanup deletes createdID after the test, but only if it carries the
+// expected prefix and equals the id this run created from slug. It then checks that
+// the tenant is gone.
+func deleteTenantOnCleanup(t *testing.T, api tenantAdmin, slug, createdID, prefix string) {
+	t.Helper()
+	t.Cleanup(func() {
+		if !strings.HasPrefix(slug, prefix) || (createdID != slug && createdID != serverTenantPrefix+slug) {
+			t.Errorf("refusing to delete tenant %q: slug %q, expected prefix %q", createdID, slug, prefix)
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), tenantCleanupLimit)
+		defer cancel()
+		if _, err := api.DeleteTenant(ctx, createdID); err != nil {
+			t.Errorf("delete tenant %q: %v", createdID, err)
+			return
+		}
+		_, err := api.GetTenant(ctx, createdID)
+		switch {
+		case errors.Is(err, graphann.ErrNotFound):
+			t.Logf("tenant %q deleted and confirmed gone", createdID)
+		case err == nil:
+			t.Errorf("tenant %q still exists after delete", createdID)
+		default:
+			t.Errorf("verify delete of tenant %q: %v", createdID, err)
+		}
+	})
+}
 
 type evalMemory struct {
 	key  string
@@ -102,10 +144,12 @@ func TestEvalRetrieval(t *testing.T) {
 		t.Fatal(err)
 	}
 	stamp := time.Now().UnixNano()
-	m := NewMemory(sdk, fmt.Sprintf("eval-%d", stamp), "corpus")
+	slug := fmt.Sprintf("%s%d", evalTenantPrefix, stamp)
+	m := NewMemory(sdk, slug, "corpus")
 	if err := m.Ensure(ctx); err != nil {
-		t.Fatal(err)
+		t.Fatalf("%v (tenant %q may exist and needs a manual check)", err, slug)
 	}
+	deleteTenantOnCleanup(t, sdk, slug, m.TenantID, evalTenantPrefix)
 
 	docKey := map[int]string{}
 	for _, e := range evalCorpus {
