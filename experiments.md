@@ -70,3 +70,108 @@ The cause of the junk change is not known. In the probe, a one-word query scored
 - A shared index does not show its embedding model through the API. Both indexes reported dimension 768 and no model name, and `embed_space_state` was `unknown`. The probe cannot say whether a shared index needs its own embedding check.
 - The hybrid result is ambiguous. The probe saw no effect on 4 documents. The eval saw an effect on 24 documents. Row 03 may have been true on an older server.
 - The score scale on this instance differs from rows 04 to 08. The recall floor of 0.35 no longer rejects unrelated queries in the eval.
+
+## Evaluation set v2 (2026-12-14)
+
+Ticket: GRAPH-396. The set gates the work of GRAPH-417. The 24-memory set above stays unchanged as a guard.
+
+### Contents
+
+The corpus has 60 memories in two invented projects: a payments API in Go (`pay`) and a mobile app in TypeScript (`app`).
+Each project has 30 memories and its own index in one throwaway tenant. Eight memories have 500 to 900 characters, so chunking matters.
+The set has 60 queries. The split into `dev` and `holdout` is fixed in `eval_corpus_test.go`.
+
+| class | dev | holdout | meaning |
+|-------|-----|---------|---------|
+| paraphrase | 9 | 9 | one stored fact, asked in other words |
+| superseded | 3 | 3 | the newer of two memories is the answer, and its text gives a later date |
+| contradicted | 2 | 2 | two memories disagree and both are expected |
+| multi-answer | 4 | 4 | two or three memories answer |
+| no-answer | 8 | 8 | nothing answers: 4 same-domain, 2 short, 2 unrelated in each part |
+| cross-project | 4 | 4 | a question about one project, asked in the index of the other project |
+
+No memory is a target in both parts. Within a part, one memory serves two queries only as the source of a cross-project query.
+A cross-project source is always a paraphrase target of the same part. The offline tests check this.
+
+### Command
+
+```
+GRAPHANN_EVALSET=1 GRAPHANN_EVALSET_PART=dev|holdout|all GRAPHANN_URL=http://127.0.0.1:38899 go test -run 'TestEvalSet$' -count=1 -v .
+```
+
+Output lines have the form `EVALSET <part> <config> <class> key=value`. The config ids are `default-tools`, `dense-nofloor`, `rerank` and `server-min-score`.
+The run went through the loopback forwarder, as in the live feature probe. Client: `graphann-client-go` v0.13.0.
+The `dev` run happened first, then one `all` run for this record. Both created one tenant, wrote only into it, and deleted it.
+Rerank and `min_score` requests are built inside the test, because `queryOpts` cannot express them.
+Both rows use the same oversample and per-document grouping as `Query`.
+
+### Baseline: `DEFAULT (tools)`
+
+`DEFAULT (tools)` is `defaultQueryOpts`: collapse and a floor of 0.35. Recall@5 is the share of expected memories in the top 5.
+Junk is the share of queries that return at least one result. A no-answer query and a cross-project query must return none.
+
+| class | part | MRR@5 | recall@5 | junk | newer first | older returned |
+|-------|------|-------|----------|------|-------------|----------------|
+| paraphrase | dev | 0.694 | 1.000 | | | |
+| paraphrase | holdout | 0.926 | 1.000 | | | |
+| superseded | dev | 1.000 | 1.000 | | 1.000 | 1.000 |
+| superseded | holdout | 0.567 | 1.000 | | 0.333 | 0.667 |
+| contradicted | dev | 1.000 | 1.000 | | | |
+| contradicted | holdout | 1.000 | 1.000 | | | |
+| multi-answer | dev | 0.750 | 0.667 | | | |
+| multi-answer | holdout | 0.875 | 0.875 | | | |
+| no-answer | dev | | | 1.000 | | |
+| no-answer | holdout | | | 1.000 | | |
+| cross-project | dev | | | 1.000 | | |
+| cross-project | holdout | | | 1.000 | | |
+
+The older memory ranked above the newer one in 0 of 3 dev queries and in 1 of 3 holdout queries.
+Over all 60 queries, MRR@5 is 0.827 for `DEFAULT (tools)` and 0.825 for plain dense. Rerank gives 0.850. The server `min_score` row matches `DEFAULT (tools)`.
+The dev numbers of the `dev` run and the `all` run are identical.
+
+### Score gap
+
+The gap uses the plain dense configuration with no floor. The top score is the score of the first result of each query.
+No-answer and cross-project queries count as empty. All other queries count as answered.
+
+| part | highest top score, empty | lowest top score, answered |
+|------|--------------------------|----------------------------|
+| dev | 0.8433 | 0.8040 |
+| holdout | 0.8440 | 0.7884 |
+| all | 0.8440 | 0.7884 |
+
+Highest top score by group over all 60 queries: no-answer domain 0.8440, no-answer short 0.8242, no-answer unrelated 0.7644, cross-project 0.8091.
+Lowest top score of the unrelated no-answer group is 0.7227.
+
+Queries on the wrong side of a floor, over all 60 queries (24 empty, 36 answered):
+
+| floor | empty above | answered below |
+|-------|-------------|----------------|
+| 0.30 to 0.70 | 24 | 0 |
+| 0.75 | 21 | 0 |
+| 0.80 | 13 | 2 |
+| 0.85 | 0 | 26 |
+| 0.90 and 0.95 | 0 | 36 |
+
+No single dense floor separates the two groups. The ranges overlap between 0.7884 and 0.8440.
+Rerank scores overlap in the same way: the highest empty score is -0.3701 and the lowest answered score is -8.0943.
+No rerank floor from -6 to 6 in steps of 1 drops every empty query and keeps every answered query.
+Floor -2 leaves 2 empty queries above it and loses 19 answered queries. Floor 0 drops every empty query but loses 28 of 36 answered queries.
+
+### What the baseline shows
+
+- The floor of 0.35 rejects no no-answer query and no cross-project query. The lowest top score in the set is 0.7227.
+- Dense scores of answered and empty queries overlap. A same-domain question with no stored answer scores up to 0.8440, and the weakest correct match scores 0.7884.
+- Rerank ranks slightly better than dense (MRR@5 0.850 against 0.825). It does not remove the overlap.
+- Rerank also lowers the share of superseded queries with the newer memory first, from 0.667 to 0.500.
+- In the holdout part, the newer memory ranked first in 1 of 3 superseded queries, and the older memory came back in 2 of 3.
+
+The `dev` part was scored twice (the `dev` run and the `all` run). The holdout part was scored once, for this record.
+Holdout must not be used for tuning.
+
+### Baseline of commit `76d95de`
+
+`git diff 76d95de..HEAD -- ops.go` shows changes in `Forget`, `Get`, `ListRecent`, the `Hit` struct and the forget constants.
+It shows no change in `Query`, `selectHits`, `toHit`, `defaultQueryOpts`, `recallMinScore`, `oversample` or the collapse code.
+The stored text prefix in `slug.go` did not change. The client changed from v0.12.0 to v0.13.0 in `go.mod`, and the 32-query eval gave identical numbers with both on 2026-12-14 (task brief).
+Thus the current code gives the baseline of `76d95de` for the retrieval path. This claim rests on the diff and on the 32-query eval. This run did not build `76d95de`.
