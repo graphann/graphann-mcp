@@ -32,6 +32,9 @@ const (
 	// the old memory a new document id.
 	retiredFmt = "Memory #%d is marked as replaced by %s, and recall leaves it out. " +
 		"The server gave it a new document id when it rewrote it: find it with " + searchToolName + "."
+	// neighbourNote tells the agent what a near neighbour is and what to do with it.
+	neighbourNote = "A high score means the same topic, not the same claim. If the new memory replaces one of these, " +
+		"call memory_store again with the same text and replaces set to its id."
 	dateLayout = "2006-01-02"
 
 	scoreSegFmt          = "score:%.3f"
@@ -289,6 +292,14 @@ func (f *formatter) stored(res StoreResult, index string) (string, error) {
 		return f.duplicate(*res.Duplicate)
 	case res.Retired != nil:
 		return fmt.Sprintf("Stored memory %s in index %s. "+retiredFmt, res.ChunkID, index, res.Retired.DocID, "the new memory"), nil
+	case len(res.Neighbours) > 0:
+		var b strings.Builder
+		for i, h := range res.Neighbours {
+			fmt.Fprintf(&b, "%d. %s\n", i+1, entry(h, noCut, fmt.Sprintf(scoreSegFmt, h.Score)))
+		}
+		lead := fmt.Sprintf("Stored memory %s in index %s. %d existing memory item(s) score high against it. %s",
+			res.ChunkID, index, len(res.Neighbours), neighbourNote)
+		return f.withBlock(lead, b.String())
 	}
 	return fmt.Sprintf("Stored memory %s in index %s.", res.ChunkID, index), nil
 }

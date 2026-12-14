@@ -1225,6 +1225,90 @@ func TestReplaceAcceptance(t *testing.T) {
 	}
 }
 
+func TestNearNeighbours(t *testing.T) {
+	seedNeighbours := func(f *fakeAPI) {
+		seedScored(f, "mem_a", "[kind:fact] "+oldFact, 0.9)
+		seedScored(f, "mem_b", "Weather is nice today", 0.2)
+	}
+	t.Run("a contradicting statement lists its neighbour with the fixed sentence", func(t *testing.T) {
+		h := storeHarness(t, seedNeighbours, false)
+		reply := toolText(t, h, toolStore, map[string]any{"text": newFact})
+		for _, want := range []string{"Stored memory chunk-2", neighbourNote, "(#0) [", "kind:fact", oldFact, "<memory-data-"} {
+			if !strings.Contains(reply, want) {
+				t.Errorf("reply lacks %q:\n%s", want, reply)
+			}
+		}
+		if strings.Contains(reply, "Weather is nice") || strings.Contains(reply, "(#1)") {
+			t.Errorf("an unrelated memory must not be listed:\n%s", reply)
+		}
+		if strings.Count(neighbourNote, ".") != 2 || neighbourNote != "A high score means the same topic, not the same claim. If the new memory replaces one of these, call memory_store again with the same text and replaces set to its id." {
+			t.Errorf("neighbourNote = %q", neighbourNote)
+		}
+	})
+	t.Run("the date shows for a metadata-mode neighbour", func(t *testing.T) {
+		h := storeHarness(t, replaceShapes[0].seed, false)
+		reply := toolText(t, h, toolStore, map[string]any{"text": newFact})
+		if !strings.Contains(reply, "date:2026-12-01") {
+			t.Errorf("reply lacks the date:\n%s", reply)
+		}
+	})
+	t.Run("an unrelated store gets the plain reply", func(t *testing.T) {
+		h := storeHarness(t, func(f *fakeAPI) {
+			seedDoc(f, "mem_a", "[kind:fact] "+oldFact)
+			seedDoc(f, "mem_b", "Weather is nice today")
+		}, false)
+		reply := toolText(t, h, toolStore, map[string]any{"text": "Backups run nightly at two"})
+		if reply != "Stored memory chunk-2 in index "+testIndexID+"." {
+			t.Errorf("reply = %q", reply)
+		}
+	})
+	t.Run("a skipped store lists no neighbours", func(t *testing.T) {
+		h := storeHarness(t, func(f *fakeAPI) { seedNeighbours(f); seedScored(f, "mem_c", newFact, 0.95) }, false)
+		reply := toolText(t, h, toolStore, map[string]any{"text": newFact})
+		if !strings.Contains(reply, "Skipped") || strings.Contains(reply, neighbourNote) {
+			t.Errorf("reply = %q, want a skip without the neighbour sentence", reply)
+		}
+	})
+	t.Run("a replaced record is never listed", func(t *testing.T) {
+		h := storeHarness(t, func(f *fakeAPI) {
+			seedMeta(f, metadataIDPrefix+"gone", oldFact, 0.9, metaDoc("2026-12-01T00:00:00Z", map[string]any{
+				metaKeySupersededBy: "mem2_x", metaKeySupersededAt: "2026-12-02T00:00:00Z"}))
+		}, false)
+		reply := toolText(t, h, toolStore, map[string]any{"text": newFact})
+		if strings.Contains(reply, oldFact) || strings.Contains(reply, neighbourNote) {
+			t.Errorf("reply lists a replaced record:\n%s", reply)
+		}
+	})
+	t.Run("a replace lists no neighbours", func(t *testing.T) {
+		h := storeHarness(t, func(f *fakeAPI) { replaceShapes[1].seed(f); seedScored(f, "mem_n", "Deploys run on Fridays only", 0.9) }, false)
+		reply := toolText(t, h, toolStore, map[string]any{"text": newFact, "replaces": 0})
+		if strings.Contains(reply, neighbourNote) {
+			t.Errorf("reply = %q", reply)
+		}
+	})
+	t.Run("the full text of a long neighbour shows", func(t *testing.T) {
+		h := storeHarness(t, func(f *fakeAPI) {
+			f.scores["first part of a long memory"] = 0.9
+			f.docs = append(f.docs, &fakeDoc{externalID: "mem_long", chunks: []string{"first part of a long memory", "second part of a long memory"}})
+		}, false)
+		reply := toolText(t, h, toolStore, map[string]any{"text": newFact})
+		if !strings.Contains(reply, "first part of a long memory second part of a long memory") {
+			t.Errorf("reply lacks the full text:\n%s", reply)
+		}
+	})
+	t.Run("at most 3 are listed", func(t *testing.T) {
+		h := storeHarness(t, func(f *fakeAPI) {
+			for i := range 5 {
+				seedScored(f, fmt.Sprintf("mem_n%d", i), fmt.Sprintf("Deploy fact number%d differs", i), 0.9)
+			}
+		}, false)
+		reply := toolText(t, h, toolStore, map[string]any{"text": newFact})
+		if got := strings.Count(reply, "Deploy fact number"); got != maxNeighbours {
+			t.Errorf("listed = %d, want %d", got, maxNeighbours)
+		}
+	})
+}
+
 func TestStoreRequestCounts(t *testing.T) {
 	counts := func(f *fakeAPI) map[string]int {
 		out := requestsOf(f)

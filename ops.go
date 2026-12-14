@@ -31,6 +31,8 @@ const (
 	dedupSimilarity = 0.8
 	// dedupProbeK is how many neighbours the duplicate check inspects.
 	dedupProbeK = 3
+	// maxNeighbours caps the near neighbours that a store reply lists.
+	maxNeighbours = 3
 	// maxForgetCandidates caps the memories a forget query lists.
 	maxForgetCandidates = 5
 	// defaultMinScore is the dense floor of forget candidates and related memories. On the
@@ -259,6 +261,7 @@ type StoreResult struct {
 	Retired    *Hit
 	ChunkID    string
 	ExternalID string
+	Neighbours []Hit
 	Chunks     int
 }
 
@@ -292,7 +295,7 @@ func (m *Memory) Store(ctx context.Context, args StoreArgs) (StoreResult, error)
 		}
 		old = &o
 	}
-	dup := m.probe(ctx, text)
+	dup, near := m.probe(ctx, text)
 	if dup != nil {
 		if old == nil {
 			return StoreResult{Duplicate: dup}, nil
@@ -313,6 +316,7 @@ func (m *Memory) Store(ctx context.Context, args StoreArgs) (StoreResult, error)
 		res.Retired = &old.hit
 		return res, nil
 	}
+	res.Neighbours = m.fullNeighbours(ctx, near)
 	return res, nil
 }
 
@@ -502,20 +506,46 @@ func (m *Memory) keptMetadata(ctx context.Context, id string) (bool, error) {
 	return ok, nil
 }
 
-// probe searches for a stored memory that states the same thing as text. A replaced memory does
-// not count, so its statement can be stored again. A failed probe is treated as "no duplicate":
-// storing twice beats losing a memory.
-func (m *Memory) probe(ctx context.Context, text string) *Hit {
+// probe searches for memories close to text. It returns the stored memory that states the same
+// thing, if any, and up to maxNeighbours others at or above dedupThreshold that do not. A replaced
+// memory counts as neither, so its statement can be stored again. A failed probe is treated as
+// "no duplicate": storing twice beats losing a memory.
+func (m *Memory) probe(ctx context.Context, text string) (dup *Hit, near []Hit) {
 	hits, err := m.Query(ctx, text, dedupProbeK, queryOpts{SkipReplaced: true})
 	if err != nil {
-		return nil
+		return nil, nil
 	}
+	seen := map[int]bool{}
 	for _, h := range hits {
-		if h.Score >= dedupThreshold && sameStatement(text, h.body()) {
-			return &h
+		if h.Score < dedupThreshold {
+			continue
+		}
+		if sameStatement(text, h.body()) {
+			return &h, nil
+		}
+		if h.HasDoc && seen[h.DocID] {
+			continue
+		}
+		seen[h.DocID] = true
+		if len(near) < maxNeighbours {
+			near = append(near, h)
 		}
 	}
-	return nil
+	return nil, near
+}
+
+// fullNeighbours replaces the matching chunk of each neighbour with its whole text. A failed read
+// keeps the chunk.
+func (m *Memory) fullNeighbours(ctx context.Context, near []Hit) []Hit {
+	for i, h := range near {
+		if !h.HasDoc {
+			continue
+		}
+		if doc, err := m.Client.GetDocument(ctx, m.TenantID, m.IndexID, h.DocID); err == nil && doc != nil && len(doc.Chunks) > 0 {
+			near[i].Text = joinChunks(doc.Chunks)
+		}
+	}
+	return near
 }
 
 // words lowercases s and splits it into letter/digit runs.
