@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -28,9 +29,15 @@ const (
 	dedupProbeK = 3
 	// maxForgetCandidates caps the memories a forget query lists.
 	maxForgetCandidates = 5
-	// recallMinScore drops weak matches from memory_recall. On the live
-	// index, relevant top hits score >= 0.37 and unrelated queries <= 0.32.
-	recallMinScore = 0.35
+	// defaultMinScore is the dense floor of forget candidates and related memories. On the
+	// live index, relevant top hits score >= 0.37 and unrelated queries <= 0.32.
+	defaultMinScore = 0.35
+	// recallMinScore is the dense floor of memory_recall. It is the highest 0.05 step that keeps
+	// MRR@5 of the 32-query set at 0.980; measured on the dev part of evaluation set v2 on 2026-12-14.
+	recallMinScore = 0.75
+	// recallMinRerank is the rerank floor of memory_recall. It is the highest 2-decimal value that
+	// loses no answered dev query of evaluation set v2; measured on 2026-12-14.
+	recallMinRerank = -8.94
 	// oversample multiplies k when fetching so per-document collapsing still
 	// fills k results.
 	oversample = 4
@@ -56,13 +63,32 @@ const (
 // queryOpts selects retrieval behaviour. The zero value is the raw dense
 // search.
 type queryOpts struct {
-	MinScore float64
-	Hybrid   bool
-	Collapse bool
+	MinScore  float64
+	MinRerank float64
+	Hybrid    bool
+	Collapse  bool
+	// Rerank asks the server for rerank scores and drops results below MinRerank.
+	Rerank bool
 }
 
 // defaultQueryOpts is the retrieval configuration used by the tools.
-var defaultQueryOpts = queryOpts{Collapse: true, MinScore: recallMinScore}
+var defaultQueryOpts = queryOpts{Collapse: true, MinScore: defaultMinScore}
+
+// recallConfig holds the thresholds of memory_recall.
+type recallConfig struct {
+	MinScore  float64
+	MinRerank float64
+}
+
+// defaultRecallConfig returns the built-in thresholds of memory_recall.
+func defaultRecallConfig() recallConfig {
+	return recallConfig{MinScore: recallMinScore, MinRerank: recallMinRerank}
+}
+
+// opts returns the retrieval options of memory_recall.
+func (c recallConfig) opts() queryOpts {
+	return queryOpts{Collapse: true, MinScore: c.MinScore, Rerank: true, MinRerank: c.MinRerank}
+}
 
 // Hit is one search result with its document coordinates decoded.
 type Hit struct {
@@ -71,13 +97,18 @@ type Hit struct {
 	Text       string
 	Scope      string
 	Score      float64
+	Rerank     float64
 	DocID      int
 	ChunkIndex int
 	HasDoc     bool
+	HasRerank  bool
 }
 
 func toHit(r graphann.SearchResult) Hit {
 	h := Hit{ChunkID: r.ID, Text: r.Text, Score: float64(r.Score)}
+	if r.RerankScore != nil {
+		h.Rerank, h.HasRerank = float64(*r.RerankScore), true
+	}
 	h.DocID, h.HasDoc = docIDFromMetadata(r.Metadata)
 	if m, ok := r.Metadata.(map[string]any); ok {
 		if ci, ok := m["chunk_index"].(float64); ok {
@@ -110,7 +141,7 @@ func (m *Memory) Query(ctx context.Context, q string, k int, o queryOpts) ([]Hit
 	if o.Collapse {
 		fetch = min(k*oversample, maxFetchK)
 	}
-	req := graphann.SearchRequest{Query: q, K: fetch, Hybrid: o.Hybrid}
+	req := graphann.SearchRequest{Query: q, K: fetch, Hybrid: o.Hybrid, Rerank: o.Rerank}
 	if o.Collapse {
 		// The server groups memories that carry an external id; collapseByDoc still
 		// merges the chunks of memories stored before external ids.
@@ -123,6 +154,15 @@ func (m *Memory) Query(ctx context.Context, q string, k int, o queryOpts) ([]Hit
 	return selectHits(resp, k, o), nil
 }
 
+// passes applies the dense floor and, for a reranked result, the rerank floor. A result
+// without a rerank score passes on the dense rule alone.
+func (o queryOpts) passes(h Hit) bool {
+	if h.Score < o.MinScore {
+		return false
+	}
+	return !o.Rerank || !h.HasRerank || h.Rerank >= o.MinRerank
+}
+
 // selectHits keeps the results at or above o.MinScore, collapses them per document when
 // o.Collapse is set, and returns at most k.
 func selectHits(resp *graphann.SearchResponse, k int, o queryOpts) []Hit {
@@ -131,9 +171,13 @@ func selectHits(resp *graphann.SearchResponse, k int, o queryOpts) []Hit {
 	}
 	hits := make([]Hit, 0, len(resp.Results))
 	for _, r := range resp.Results {
-		if h := toHit(r); h.Score >= o.MinScore {
+		if h := toHit(r); o.passes(h) {
 			hits = append(hits, h)
 		}
+	}
+	if o.Rerank {
+		// The server orders reranked results by rerank score; keep the dense order.
+		sort.SliceStable(hits, func(i, j int) bool { return hits[i].Score > hits[j].Score })
 	}
 	if o.Collapse {
 		hits = collapseByDoc(hits)

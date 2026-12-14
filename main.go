@@ -15,8 +15,11 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
+	"math"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,6 +36,51 @@ const devVersion = "dev"
 // defaultGraphANNURL is the fallback GraphANN base URL if $GRAPHANN_URL is
 // not set. Matches the production instance on the internal network.
 const defaultGraphANNURL = "http://10.0.1.21:38888"
+
+// Environment variables that set the recall thresholds. A flag overrides its variable.
+const (
+	recallMinScoreEnv  = "GRAPHANN_RECALL_MIN_SCORE"
+	recallMinRerankEnv = "GRAPHANN_RECALL_MIN_RERANK"
+)
+
+// recallConfigFromEnv returns the recall thresholds with the environment overrides applied. A
+// value that is not a finite number is an error.
+func recallConfigFromEnv(getenv func(string) string) (recallConfig, error) {
+	rc := defaultRecallConfig()
+	for _, f := range []struct {
+		dst *float64
+		key string
+	}{{&rc.MinScore, recallMinScoreEnv}, {&rc.MinRerank, recallMinRerankEnv}} {
+		raw := strings.TrimSpace(getenv(f.key))
+		if raw == "" {
+			continue
+		}
+		v, err := strconv.ParseFloat(raw, 64)
+		if err != nil || !isFinite(v) {
+			return recallConfig{}, fmt.Errorf("%s=%q: want a finite number", f.key, raw)
+		}
+		*f.dst = v
+	}
+	return rc, nil
+}
+
+// registerRecallFlags defines the recall flags on fs with defaults from env, so a flag wins over
+// its environment variable. The returned function reads the parsed values.
+func registerRecallFlags(fs *flag.FlagSet, env recallConfig) func() recallConfig {
+	score := fs.Float64("recall-min-score", env.MinScore, "memory_recall dense score floor (or $"+recallMinScoreEnv+")")
+	rerank := fs.Float64("recall-min-rerank", env.MinRerank, "memory_recall rerank score floor (or $"+recallMinRerankEnv+")")
+	return func() recallConfig { return recallConfig{MinScore: *score, MinRerank: *rerank} }
+}
+
+func isFinite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
+
+// validate rejects a threshold that is not a finite number, which no score can satisfy or fail.
+func (c recallConfig) validate() error {
+	if !isFinite(c.MinScore) || !isFinite(c.MinRerank) {
+		return fmt.Errorf("-recall-min-score=%v -recall-min-rerank=%v: want finite numbers", c.MinScore, c.MinRerank)
+	}
+	return nil
+}
 
 // versionLine returns the -version output without a trailing newline.
 func versionLine() string {
@@ -55,8 +103,18 @@ func main() {
 		"tenant friendly name (or $GRAPHANN_TENANT; defaults to $USER-claude)")
 	index := flag.String("index", resolveIndex(),
 		"index friendly name (or $GRAPHANN_INDEX; defaults to an identity derived from the git repository)")
+	envRecall, err := recallConfigFromEnv(os.Getenv)
+	if err != nil {
+		log.Fatalf("recall thresholds: %v", err)
+	}
+	recallFrom := registerRecallFlags(flag.CommandLine, envRecall)
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
+
+	rc := recallFrom()
+	if err := rc.validate(); err != nil {
+		log.Fatalf("recall thresholds: %v", err)
+	}
 
 	if *showVersion {
 		// stdout is safe here: we're exiting before the MCP loop starts.
@@ -104,7 +162,7 @@ func main() {
 		log.Printf("bootstrap ok: %s", mem.bootstrapLine())
 	}
 
-	server := newServer(mem, randomNonce)
+	server := newServer(mem, randomNonce, rc)
 
 	if err := server.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
 		log.Fatalf("server exited: %v", err)
@@ -112,7 +170,7 @@ func main() {
 }
 
 // newServer builds the MCP server with its instructions and all seven tools.
-func newServer(mem *Memory, nonce func() (string, error)) *mcp.Server {
+func newServer(mem *Memory, nonce func() (string, error), rc recallConfig) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "graphann-memory",
 		Version: version,
@@ -121,7 +179,7 @@ func newServer(mem *Memory, nonce func() (string, error)) *mcp.Server {
 	f := newMemoryFormatter(mem, nonce)
 	registerStore(server, mem, f)
 	registerSearch(server, mem, f)
-	registerRecall(server, mem, f)
+	registerRecall(server, mem, f, rc)
 	registerForget(server, mem, f)
 	registerListRecent(server, mem, f)
 	registerRelated(server, mem, f)

@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"math"
+	"sort"
 	"strings"
 
 	graphann "github.com/graphann/graphann-client-go"
@@ -14,6 +16,7 @@ type fakeAPI struct {
 	tenants   map[string]bool
 	indexes   map[string]string  // index id -> owning tenant
 	scores    map[string]float32 // chunk text -> forced score
+	reranks   map[string]float32 // chunk text -> rerank score, given only to a rerank request
 	numDocs   map[string]int     // index id -> documents the index reports
 	docs      []*fakeDoc
 	searches  []graphann.SearchRequest
@@ -30,7 +33,7 @@ type fakeDoc struct {
 }
 
 func newFake() *fakeAPI {
-	return &fakeAPI{tenants: map[string]bool{}, indexes: map[string]string{}, numDocs: map[string]int{}, scores: map[string]float32{}}
+	return &fakeAPI{tenants: map[string]bool{}, indexes: map[string]string{}, numDocs: map[string]int{}, scores: map[string]float32{}, reranks: map[string]float32{}}
 }
 
 func (f *fakeAPI) GetTenant(_ context.Context, id string) (*graphann.Tenant, error) {
@@ -136,6 +139,15 @@ func (f *fakeAPI) Search(_ context.Context, _, _ string, r graphann.SearchReques
 	if len(all) > r.K {
 		all = all[:r.K]
 	}
+	if r.Rerank && len(f.reranks) > 0 {
+		// A server that reranks puts the results in rerank order and adds the score.
+		for i := range all {
+			if v, ok := f.reranks[all[i].Text]; ok {
+				all[i].RerankScore = &v
+			}
+		}
+		sort.SliceStable(all, func(i, j int) bool { return rerankOf(all[i]) > rerankOf(all[j]) })
+	}
 	if r.Hops >= 2 && len(all) > 1 {
 		via := all[0]
 		for i := 1; i < len(all); i++ {
@@ -170,6 +182,14 @@ func (f *fakeAPI) DeleteDocument(_ context.Context, _, _ string, id int) (*graph
 
 func (f *fakeAPI) GetLiveStats(context.Context, string, string) (*graphann.LiveStatsResponse, error) {
 	return &graphann.LiveStatsResponse{Documents: len(f.docs)}, nil
+}
+
+// rerankOf returns the rerank score of r, or the lowest score when it has none.
+func rerankOf(r graphann.SearchResult) float32 {
+	if r.RerankScore == nil {
+		return -math.MaxFloat32
+	}
+	return *r.RerankScore
 }
 
 func overlap(q, c string) float32 {

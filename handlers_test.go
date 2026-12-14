@@ -32,6 +32,9 @@ const (
 	scoreHigh = 0.95
 	scoreMid  = 0.6
 	scoreLow  = 0.2
+	// scoreRecallPass clears the recall floor; scoreBelowRecall clears the search and forget floor only.
+	scoreRecallPass  = 0.8
+	scoreBelowRecall = 0.5
 
 	fanoutFactor = 4 // oversample in ops.go, restated so a change there is noticed
 )
@@ -92,7 +95,7 @@ func newServerSession(t *testing.T, api graphAPI, protocolVersion string) (*Memo
 // newSessionFor serves mem over an in-memory transport and returns the client session.
 func newSessionFor(t *testing.T, mem *Memory, protocolVersion string) *mcp.ClientSession {
 	t.Helper()
-	server := newServer(mem, counterNonce())
+	server := newServer(mem, counterNonce(), defaultRecallConfig())
 
 	ctx := context.Background()
 	serverT, clientT := mcp.NewInMemoryTransports()
@@ -433,7 +436,7 @@ func TestMemorySearch(t *testing.T) {
 func TestMemoryRecall(t *testing.T) {
 	seedMixed := func(f *fakeAPI) {
 		seedScored(f, memoryIDPrefix+"a", "[kind:preference] tabs over spaces", 0.9)
-		seedScored(f, memoryIDPrefix+"b", "postgres for billing", scoreMid)
+		seedScored(f, memoryIDPrefix+"b", "postgres for billing", scoreRecallPass)
 		seedScored(f, memoryIDPrefix+"c", "weather is nice", scoreLow)
 	}
 	runToolCases(t, toolRecall, []toolCase{
@@ -1073,4 +1076,72 @@ func TestOutputHeaderNamesTheSelectedIndex(t *testing.T) {
 	if !strings.Contains(text, "Memories of project proj.") || !strings.Contains(text, `project="proj"`) {
 		t.Fatalf("header does not name the legacy index: %q", text)
 	}
+}
+
+func TestMemoryRecallRerankGate(t *testing.T) {
+	pass, fail := float32(recallMinRerank+1), float32(recallMinRerank-1)
+	seed := func(f *fakeAPI) {
+		seedScored(f, memoryIDPrefix+"a", "alpha strong", 0.9)
+		seedScored(f, memoryIDPrefix+"b", "bravo reranked low", 0.88)
+		seedScored(f, memoryIDPrefix+"c", "charlie reranked high", 0.8)
+		f.reranks["alpha strong"], f.reranks["bravo reranked low"], f.reranks["charlie reranked high"] = pass, fail, pass+3
+	}
+	runToolCases(t, toolRecall, []toolCase{
+		{
+			name:     "a result below the rerank threshold is dropped and the dense order stays",
+			seed:     seed,
+			args:     map[string]any{"query": "tabs"},
+			contains: []string{"[Memory: 2 relevant item(s)]", "1. (#0)", "2. (#2)"},
+			absent:   []string{"bravo"},
+			check: func(t *testing.T, f *fakeAPI) {
+				if !lastSearch(t, f).Rerank {
+					t.Error("recall did not request rerank")
+				}
+			},
+		},
+		{
+			name: "a server without rerank scores leaves the dense rule alone",
+			seed: func(f *fakeAPI) {
+				seedScored(f, memoryIDPrefix+"a", "alpha strong", 0.9)
+				seedScored(f, memoryIDPrefix+"b", "bravo weak", 0.4)
+			},
+			args:     map[string]any{"query": "tabs"},
+			contains: []string{"[Memory: 1 relevant item(s)]", "alpha strong"},
+			absent:   []string{"bravo"},
+		},
+	})
+}
+
+func TestOtherToolsKeepTheirRules(t *testing.T) {
+	seed := func(f *fakeAPI) {
+		seedScored(f, memoryIDPrefix+"a", "tabs over spaces", scoreBelowRecall)
+		f.reranks["tabs over spaces"] = -30
+	}
+	noRerank := func(t *testing.T, f *fakeAPI) {
+		t.Helper()
+		for _, r := range f.searches {
+			if r.Rerank {
+				t.Errorf("request %+v asked for rerank", r)
+			}
+		}
+	}
+	t.Run("recall hides what search and forget still show", func(t *testing.T) {
+		runToolCases(t, toolRecall, []toolCase{{name: "recall", seed: seed, args: map[string]any{"query": "tabs"}, contains: []string{"no relevant items"}}})
+	})
+	runToolCases(t, toolSearch, []toolCase{{name: "search shows a result below the recall floor", seed: seed, args: map[string]any{"query": "tabs"}, contains: []string{"tabs over spaces", "score:0.500"}, check: noRerank}})
+	runToolCases(t, toolForget, []toolCase{{name: "forget lists a candidate below the recall floor", seed: seed, args: map[string]any{"query": "tabs"}, contains: []string{"tabs over spaces"}, check: noRerank}})
+	runToolCases(t, toolRelated, []toolCase{{
+		name: "related lists a legacy source's neighbour below the recall floor",
+		seed: func(f *fakeAPI) {
+			seedScored(f, "", "tabs over spaces", 0.9)
+			seedScored(f, memoryIDPrefix+"b", "tabs over spaces in Go", scoreBelowRecall)
+		},
+		args:     map[string]any{"id": 0},
+		contains: []string{"in Go"},
+		check:    noRerank,
+	}})
+	runToolCases(t, toolStore, []toolCase{{
+		name: "store probes for a duplicate without rerank", seed: seed,
+		args: map[string]any{"text": "a brand new fact"}, contains: []string{"Stored memory"}, check: noRerank,
+	}})
 }

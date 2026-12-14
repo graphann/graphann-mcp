@@ -92,7 +92,7 @@ type RecallArgs struct {
 	K     int    `json:"k,omitempty" jsonschema:"maximum number of items to return (default 5, max 20)"`
 }
 
-func registerRecall(server *mcp.Server, mem *Memory, f *formatter) {
+func registerRecall(server *mcp.Server, mem *Memory, f *formatter, rc recallConfig) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "memory_recall",
 		Description: "Call this at the start of a task, before you read code or plan, to load what earlier sessions stored about it. " +
@@ -107,7 +107,7 @@ func registerRecall(server *mcp.Server, mem *Memory, f *formatter) {
 		if err := mem.Ensure(ctx); err != nil {
 			return errorResult(fmt.Sprintf("bootstrap: %v", err)), nil, nil
 		}
-		hits, err := mem.Query(ctx, q, clampK(args.K, recallDefaultK, recallMaxK), defaultQueryOpts)
+		hits, err := mem.Query(ctx, q, clampK(args.K, recallDefaultK, recallMaxK), rc.opts())
 		if err != nil {
 			return errorResult(fmt.Sprintf("recall: %v", err)), nil, nil
 		}
