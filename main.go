@@ -93,12 +93,21 @@ func main() {
 		log.Printf("bootstrap ok: tenant=%s index=%s", mem.TenantID, mem.IndexID)
 	}
 
+	server := newServer(mem, randomNonce)
+
+	if err := server.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
+		log.Fatalf("server exited: %v", err)
+	}
+}
+
+// newServer builds the MCP server with its instructions and all seven tools.
+func newServer(mem *Memory, nonce func() (string, error)) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "graphann-memory",
 		Version: version,
-	}, nil)
+	}, &mcp.ServerOptions{Instructions: serverInstructions})
 
-	f := newFormatter(mem.IndexSlug, randomNonce)
+	f := newFormatter(mem.IndexSlug, nonce)
 	registerStore(server, mem, f)
 	registerSearch(server, mem, f)
 	registerRecall(server, mem, f)
@@ -106,10 +115,7 @@ func main() {
 	registerListRecent(server, mem, f)
 	registerRelated(server, mem, f)
 	registerGet(server, mem, f)
-
-	if err := server.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
-		log.Fatalf("server exited: %v", err)
-	}
+	return server
 }
 
 // envOr returns the environment variable value or def if unset/empty after

@@ -73,26 +73,19 @@ func (f *failingAPI) GetDocument(ctx context.Context, t, i string, id int) (*gra
 	return f.fakeAPI.GetDocument(ctx, t, i, id)
 }
 
-// harness is a full MCP server wired like main.go, with an in-memory client session.
+// harness is the full MCP server from newServer, with an in-memory client session.
 type harness struct {
 	fake *fakeAPI
 	mem  *Memory
 	cs   *mcp.ClientSession
 }
 
-// newServerSession registers the seven tools over api and returns a connected client session.
-func newServerSession(t *testing.T, api graphAPI) (*Memory, *mcp.ClientSession) {
+// newServerSession builds the real server over api and returns a connected client session. A
+// non-empty protocolVersion is the version the client asks for.
+func newServerSession(t *testing.T, api graphAPI, protocolVersion string) (*Memory, *mcp.ClientSession) {
 	t.Helper()
 	mem := NewMemory(api, testTenant, testIndex)
-	server := mcp.NewServer(&mcp.Implementation{Name: "graphann-memory", Version: version}, nil)
-	f := newFormatter(testIndex, counterNonce())
-	registerStore(server, mem, f)
-	registerSearch(server, mem, f)
-	registerRecall(server, mem, f)
-	registerForget(server, mem, f)
-	registerListRecent(server, mem, f)
-	registerRelated(server, mem, f)
-	registerGet(server, mem, f)
+	server := newServer(mem, counterNonce())
 
 	ctx := context.Background()
 	serverT, clientT := mcp.NewInMemoryTransports()
@@ -100,7 +93,7 @@ func newServerSession(t *testing.T, api graphAPI) (*Memory, *mcp.ClientSession) 
 	if err != nil {
 		t.Fatalf("server connect: %v", err)
 	}
-	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil).Connect(ctx, clientT, nil)
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil).Connect(ctx, clientT, &mcp.ClientSessionOptions{ProtocolVersion: protocolVersion})
 	if err != nil {
 		t.Fatalf("client connect: %v", err)
 	}
@@ -118,7 +111,7 @@ func newHarness(t *testing.T, seed func(*fakeAPI)) *harness {
 	if seed != nil {
 		seed(f)
 	}
-	mem, cs := newServerSession(t, f)
+	mem, cs := newServerSession(t, f, "")
 	return &harness{fake: f, mem: mem, cs: cs}
 }
 
@@ -131,7 +124,7 @@ func newFailingHarness(t *testing.T, seed func(*fakeAPI), cfg func(*failingAPI))
 	}
 	api := &failingAPI{fakeAPI: f}
 	cfg(api)
-	mem, cs := newServerSession(t, api)
+	mem, cs := newServerSession(t, api, "")
 	return &harness{fake: f, mem: mem, cs: cs}
 }
 

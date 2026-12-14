@@ -35,11 +35,12 @@ type StoreArgs struct {
 func registerStore(server *mcp.Server, mem *Memory, f *formatter) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "memory_store",
-		Description: "Persist a fact, preference, decision, or note into the current project's long-term memory. " +
-			"Use when the user tells you something worth remembering across sessions, " +
-			"when you make a notable decision, or when you discover context that future sessions will need. " +
+		Description: "Call this when you learn a durable fact: a decision and its reason, a non-obvious constraint, " +
+			"a fix for a recurring failure, or a user preference. " +
+			"Store one fact per call, and never a secret, personal data, or something the code or git history already records. " +
 			"Writes are deduplicated: a memory that states the same thing as an existing one is skipped. " +
 			"A changed or contradicting statement is stored as a new memory — forget the outdated one.",
+		Annotations: writeAnnotations(false),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args StoreArgs) (*mcp.CallToolResult, any, error) {
 		res, err := mem.Store(ctx, args)
 		if err != nil {
@@ -63,9 +64,10 @@ type SearchArgs struct {
 func registerSearch(server *mcp.Server, mem *Memory, f *formatter) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "memory_search",
-		Description: "Search long-term memory and return ranked results with similarity scores and ids. " +
-			"Use this when you want to inspect what's in memory, compare multiple candidates, or reason about " +
-			"whether a fact exists. For pulling context into the current task, prefer memory_recall instead.",
+		Description: "Call this during the work to answer a specific question from memory, or to check whether a fact is stored. " +
+			"Returns ranked results with similarity scores and ids, and has no score floor, so weak matches show too. " +
+			"At the start of a task, call memory_recall instead.",
+		Annotations: readAnnotations(),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args SearchArgs) (*mcp.CallToolResult, any, error) {
 		q, res := requireQuery(args.Query)
 		if res != nil {
@@ -93,9 +95,10 @@ type RecallArgs struct {
 func registerRecall(server *mcp.Server, mem *Memory, f *formatter) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "memory_recall",
-		Description: "Recall the most relevant memories for the current task as a compact context block. " +
-			"Call this at the start of work on a project or when the user references something you don't have in " +
-			"current context. Returns fewer, cleaner results than memory_search — optimised for direct use.",
+		Description: "Call this at the start of a task, before you read code or plan, to load what earlier sessions stored about it. " +
+			"Returns the memories most relevant to the task description, best match first, and hides weak matches. " +
+			"For a specific question during the work, call memory_search instead.",
+		Annotations: readAnnotations(),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args RecallArgs) (*mcp.CallToolResult, any, error) {
 		q, res := requireQuery(args.Query)
 		if res != nil {
@@ -123,9 +126,10 @@ type ForgetArgs struct {
 func registerForget(server *mcp.Server, mem *Memory, f *formatter) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "memory_forget",
-		Description: "Delete a memory from long-term storage, by document id or by natural-language query. " +
-			"A query deletes the top match only when it is confident and clearly ahead of the runner-up; otherwise candidates are listed so you can retry with an id. " +
-			"Use when the user explicitly asks you to forget something, or when a stored memory is outdated and needs removal.",
+		Description: "Call this only when the user asks you to forget something, or when a memory is proven wrong. " +
+			"Deletes one memory by document id or by natural-language query. " +
+			"A query deletes the top match only when it is confident and clearly ahead of the runner-up; otherwise candidates are listed so you can retry with an id.",
+		Annotations: writeAnnotations(true),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args ForgetArgs) (*mcp.CallToolResult, any, error) {
 		q := strings.TrimSpace(args.Query)
 		if q == "" && args.ID == nil {
@@ -154,10 +158,11 @@ type RelatedArgs struct {
 func registerRelated(server *mcp.Server, mem *Memory, f *formatter) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "memory_related",
-		Description: "Find memories related to one stored memory, by its document id, without writing a query. " +
+		Description: "Call this to find memories linked to one memory you already know, by its document id, without writing a query. " +
 			"hops=1 returns the memories most similar to it. hops=2 walks through another memory and returns memories " +
 			"outside its direct neighbours, each with the memory it was reached through: use it to find non-obvious links. " +
 			"Memories stored before this tool existed are matched by their text, one hop only.",
+		Annotations: readAnnotations(),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args RelatedArgs) (*mcp.CallToolResult, any, error) {
 		res, err := mem.Related(ctx, args.ID, clampK(args.K, relatedDefaultK, relatedMaxK), args.Hops)
 		if err != nil {
@@ -180,8 +185,9 @@ type GetArgs struct {
 func registerGet(server *mcp.Server, mem *Memory, f *formatter) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: getToolName,
-		Description: "Read the full, uncut text of one memory by its document id. " +
-			"Use it when a result is marked [cut: ...]. The text comes with its scope, date, kind, tags and source.",
+		Description: "Call this to read the full text of one memory by its document id, for example when a result is marked cut. " +
+			"Returns the whole memory, never cut, with its scope, date, kind, tags and source.",
+		Annotations: readAnnotations(),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args GetArgs) (*mcp.CallToolResult, any, error) {
 		h, err := mem.Get(ctx, args.ID)
 		if err != nil {
@@ -201,9 +207,9 @@ type ListRecentArgs struct {
 func registerListRecent(server *mcp.Server, mem *Memory, f *formatter) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "memory_list_recent",
-		Description: "List the most recently stored memories in this project, newest first. " +
-			"Use when the user asks 'what did I just remember' or when you want to see fresh context without a specific query. " +
-			"Returns at most k items, skipping any that have been forgotten.",
+		Description: "Call this when the user asks what was stored lately, or to see the newest memories without a query. " +
+			"Returns at most k memories of this project, newest first, skipping forgotten ones.",
+		Annotations: readAnnotations(),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args ListRecentArgs) (*mcp.CallToolResult, any, error) {
 		items, total, err := mem.ListRecent(ctx, clampK(args.K, recentDefaultK, recentMaxK))
 		if err != nil {
@@ -220,6 +226,19 @@ func registerListRecent(server *mcp.Server, mem *Memory, f *formatter) {
 }
 
 // ---- helpers ------------------------------------------------------------
+
+// ptr returns a pointer to v, for the optional fields of the SDK types.
+func ptr[T any](v T) *T { return &v }
+
+// readAnnotations marks a tool that only reads from the configured GraphANN instance.
+func readAnnotations() *mcp.ToolAnnotations {
+	return &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: ptr(false)}
+}
+
+// writeAnnotations marks a tool that changes the configured GraphANN instance.
+func writeAnnotations(destructive bool) *mcp.ToolAnnotations {
+	return &mcp.ToolAnnotations{DestructiveHint: ptr(destructive), OpenWorldHint: ptr(false)}
+}
 
 // clampK normalises a caller-supplied k to [1, max], falling back to def
 // when the input is non-positive.
