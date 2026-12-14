@@ -117,7 +117,7 @@ How an MCP client uses server instructions depends on the client. If you want a 
 - At the start of non-trivial work, call `memory_recall` with the task description.
 - Call `memory_store` for decisions, preferences, and facts that a future session needs.
 - Store the reason for a decision, not only the decision.
-- When a stored memory is outdated, call `memory_forget`, then store the new one.
+- When a stored memory is outdated, call `memory_forget` with its `id`, then store the new one.
 ```
 
 ## Configuration
@@ -188,7 +188,7 @@ Do nothing. The default index follows the project directory name. Two directorie
 | `memory_recall` | Call at the start of a task. Returns the memories most relevant to the task, best match first. |
 | `memory_search` | Call for a specific question during the work. Returns ranked results with scores and ids. |
 | `memory_list_recent` | Lists the newest memories. |
-| `memory_forget` | Call only when the user asks or a memory is proven wrong. Deletes a memory by id or by query. |
+| `memory_forget` | Call only when the user asks or a memory is proven wrong. Deletes a memory by id. A query only lists candidates. |
 | `memory_related` | Finds memories related to one memory, or linked to it through another memory. |
 | `memory_get` | Returns the full text of one memory by its id. |
 
@@ -276,14 +276,13 @@ Get returns the full text of one memory, never cut, in the same data block. An u
 | Argument | Type | Required | Meaning |
 |----------|------|----------|---------|
 | `id` | integer | one of the two | The document id. Deletes exactly that memory. It takes precedence over `query`. |
-| `query` | string | one of the two | A description of the memory. |
+| `query` | string | one of the two | A description of the memory. Lists candidates and deletes nothing. |
 
-A query deletes the top match only when both conditions hold:
+A delete is permanent and cannot be undone. Only a call with `id` deletes. An unknown `id` returns an error.
 
-- The score is at least 0.85.
-- The score is at least 0.05 higher than the second match.
+A call with `query` deletes nothing. It returns at most 5 matches, each with its id, scope, date, kind and text, and says that nothing was deleted. Call `memory_forget` again with the `id` of the memory to delete. The list holds only matches that score at least 0.35.
 
-Otherwise nothing is deleted. The tool lists the candidates with their ids, and you retry with `id`.
+Releases up to v0.2.37 deleted the top match of a query when its score was high. A similarity score no longer selects what the server deletes.
 
 ## How storage and retrieval behave
 
@@ -355,6 +354,6 @@ Set `GRAPHANN_URL` to test against a different server. The evaluation leaves its
 | `create index ...: conflict` | Another tenant owns the plain ID, and the fallback ID is also taken. Set `GRAPHANN_INDEX` to a different name. |
 | The first store is slow. | The new index is warming up. The client retries for up to about 16 seconds. This happens once per index. |
 | `memory_recall` returns nothing for a memory you stored. | The match scored below 0.35. Use `memory_search` to see the score, and rephrase the query. |
-| `memory_forget` refuses and lists candidates. | The query is ambiguous or weak. Retry with the `id` from the list. |
+| `memory_forget` lists candidates and deletes nothing. | A query never deletes. Call it again with the `id` from the list. |
 | `memory_store` reports "Skipped". | An equivalent memory exists. The message shows its id. |
 | Memory is missing after you move a project. | The index follows the directory name. Set `GRAPHANN_INDEX` to the old name. |
