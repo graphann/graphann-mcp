@@ -71,6 +71,9 @@ func TestServerInstructions(t *testing.T) {
 			"memory_get", "memory_forget",
 			"When a fact changed, store the new fact with replaces set to the id of the old memory.",
 			"Use memory_forget only when the user asks, or when a memory is proven wrong and has no replacement.",
+			"Use scope shared with memory_store only for a fact that holds for every project of this user, such as a general preference or a tool convention.",
+			"Never use it for a fact about one project, and never store a secret in any scope.",
+			"Pass scope shared with the id of a result that is marked scope:shared.",
 		} {
 			if !strings.Contains(serverInstructions, want) {
 				t.Errorf("instructions lack %q", want)
@@ -151,6 +154,45 @@ func TestStoreDescribesReplaces(t *testing.T) {
 	}
 	if slices.Contains(in.Required, "replaces") {
 		t.Error("replaces must be optional")
+	}
+}
+
+func TestSharedScopeIsDescribed(t *testing.T) {
+	byName := map[string]*mcp.Tool{}
+	for _, tool := range listTools(t, newHarness(t, nil).cs) {
+		byName[tool.Name] = tool
+	}
+	schemaOf := func(name string) map[string]struct {
+		Description string `json:"description"`
+	} {
+		raw, err := json.Marshal(byName[name].InputSchema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var in struct {
+			Properties map[string]struct {
+				Description string `json:"description"`
+			} `json:"properties"`
+		}
+		if err := json.Unmarshal(raw, &in); err != nil {
+			t.Fatal(err)
+		}
+		return in.Properties
+	}
+	for _, name := range []string{toolStore, toolSearch, toolListRecent, toolGet, toolForget, toolRelated} {
+		p, ok := schemaOf(name)["scope"]
+		if !ok || !strings.Contains(p.Description, "shared") {
+			t.Errorf("%s has no scope argument that names shared: %+v", name, p)
+		}
+	}
+	if _, ok := schemaOf(toolRecall)["scope"]; ok {
+		t.Error("memory_recall reads both indexes and takes no scope")
+	}
+	if !strings.Contains(byName[toolRecall].Description, "shared memory") || !strings.Contains(byName[toolSearch].Description, "scope") {
+		t.Error("recall and search must say that they can read the shared memory")
+	}
+	if p := schemaOf(toolStore)["scope"].Description; !strings.Contains(p, "holds for every project") || !strings.Contains(p, "never for a secret") {
+		t.Errorf("store scope description = %q", p)
 	}
 }
 

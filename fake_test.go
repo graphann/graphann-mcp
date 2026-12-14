@@ -64,6 +64,18 @@ func (f *fakeAPI) docsOf(ix string) *[]*fakeDoc {
 	return &f.docs
 }
 
+// own gives index ix a document list of its own, so one fake can hold many projects.
+func (f *fakeAPI) own(ix string) *[]*fakeDoc {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.separate == nil {
+		f.separate = map[string]*[]*fakeDoc{}
+	}
+	d := &[]*fakeDoc{}
+	f.separate[ix] = d
+	return d
+}
+
 func newFake() *fakeAPI {
 	return &fakeAPI{tenants: map[string]bool{}, indexes: map[string]string{}, numDocs: map[string]int{}, scores: map[string]float32{}, reranks: map[string]float32{}}
 }

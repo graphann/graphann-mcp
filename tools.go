@@ -64,7 +64,9 @@ func registerStore(server *mcp.Server, mem *Memory, f *formatter) {
 // SearchArgs is the schema for the memory_search tool.
 type SearchArgs struct {
 	Query string `json:"query" jsonschema:"natural-language query describing what to find in memory"`
-	K     int    `json:"k,omitempty" jsonschema:"maximum number of results (default 10, max 100)"`
+	Scope string `json:"scope,omitempty" jsonschema:"project (default), shared, or all for both merged. The shared index holds facts that hold for every project of this user."`
+
+	K int `json:"k,omitempty" jsonschema:"maximum number of results (default 10, max 100)"`
 }
 
 func registerSearch(server *mcp.Server, mem *Memory, f *formatter) {
@@ -72,6 +74,7 @@ func registerSearch(server *mcp.Server, mem *Memory, f *formatter) {
 		Name: "memory_search",
 		Description: "Call this during the work to answer a specific question from memory, or to check whether a fact is stored. " +
 			"Returns ranked results with similarity scores and ids, and has no score floor, so weak matches show too. " +
+			"Set scope to shared or all to read the shared memory. " +
 			"At the start of a task, call memory_recall instead.",
 		Annotations: readAnnotations(),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args SearchArgs) (*mcp.CallToolResult, any, error) {
@@ -82,11 +85,27 @@ func registerSearch(server *mcp.Server, mem *Memory, f *formatter) {
 		if err := mem.Ensure(ctx); err != nil {
 			return errorResult(fmt.Sprintf("bootstrap: %v", err)), nil, nil
 		}
-		hits, err := mem.Query(ctx, q, clampK(args.K, searchDefaultK, searchMaxK), queryOpts{Collapse: true})
+		k, o := clampK(args.K, searchDefaultK, searchMaxK), queryOpts{Collapse: true}
+		var hits []Hit
+		var failed bool
+		var err error
+		switch args.Scope {
+		case "", scopeProject:
+			hits, err = mem.Query(ctx, q, k, o)
+		case scopeAll:
+			hits, failed, err = mem.QueryAcross(ctx, q, k, o)
+		case scopeShared:
+			var target *Memory
+			if target, err = mem.forScope(ctx, scopeShared, false); err == nil {
+				hits, err = target.Query(ctx, q, k, o)
+			}
+		default:
+			return errorResult(errBadSearchScope.Error()), nil, nil
+		}
 		if err != nil {
 			return errorResult(fmt.Sprintf("search: %v", err)), nil, nil
 		}
-		return formatted(f.search(q, hits))
+		return withUnreadable(f.search(q, hits))(failed)
 	})
 }
 
@@ -104,6 +123,7 @@ func registerRecall(server *mcp.Server, mem *Memory, f *formatter, rc recallConf
 		Description: "Call this at the start of a task, before you read code or plan, to load what earlier sessions stored about it. " +
 			"Returns the memories most relevant to the task description, best match first. " +
 			"It hides matches below its score thresholds, and shows the score of each result. " +
+			"It also reads the shared memory of this user, when one exists. " +
 			"For a specific question during the work, call memory_search instead.",
 		Annotations: readAnnotations(),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args RecallArgs) (*mcp.CallToolResult, any, error) {
@@ -114,11 +134,11 @@ func registerRecall(server *mcp.Server, mem *Memory, f *formatter, rc recallConf
 		if err := mem.Ensure(ctx); err != nil {
 			return errorResult(fmt.Sprintf("bootstrap: %v", err)), nil, nil
 		}
-		hits, err := mem.Query(ctx, q, clampK(args.K, recallDefaultK, recallMaxK), rc.opts())
+		hits, failed, err := mem.QueryAcross(ctx, q, clampK(args.K, recallDefaultK, recallMaxK), rc.opts())
 		if err != nil {
 			return errorResult(fmt.Sprintf("recall: %v", err)), nil, nil
 		}
-		return formatted(f.recall(q, hits))
+		return withUnreadable(f.recall(q, hits))(failed)
 	})
 }
 
@@ -226,7 +246,8 @@ func registerGet(server *mcp.Server, mem *Memory, f *formatter) {
 
 // ListRecentArgs is the schema for the memory_list_recent tool.
 type ListRecentArgs struct {
-	K int `json:"k,omitempty" jsonschema:"maximum number of recent items to return (default 10, max 50)"`
+	Scope string `json:"scope,omitempty" jsonschema:"project (default) or shared: the index to list."`
+	K     int    `json:"k,omitempty" jsonschema:"maximum number of recent items to return (default 10, max 50)"`
 }
 
 func registerListRecent(server *mcp.Server, mem *Memory, f *formatter) {
@@ -236,7 +257,11 @@ func registerListRecent(server *mcp.Server, mem *Memory, f *formatter) {
 			"Returns at most k memories of this project, newest first, skipping forgotten ones.",
 		Annotations: readAnnotations(),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args ListRecentArgs) (*mcp.CallToolResult, any, error) {
-		items, total, err := mem.ListRecent(ctx, clampK(args.K, recentDefaultK, recentMaxK))
+		target, err := mem.forScope(ctx, args.Scope, false)
+		if err != nil {
+			return errorResult(err.Error()), nil, nil
+		}
+		items, total, err := target.ListRecent(ctx, clampK(args.K, recentDefaultK, recentMaxK))
 		if err != nil {
 			return errorResult(err.Error()), nil, nil
 		}
@@ -251,6 +276,17 @@ func registerListRecent(server *mcp.Server, mem *Memory, f *formatter) {
 }
 
 // ---- helpers ------------------------------------------------------------
+
+// withUnreadable returns a function that adds the fixed line when the shared search failed. The line
+// holds no memory text, so it sits outside the data block.
+func withUnreadable(text string, err error) func(failed bool) (*mcp.CallToolResult, any, error) {
+	return func(failed bool) (*mcp.CallToolResult, any, error) {
+		if err == nil && failed {
+			text += "\n" + sharedUnreadable
+		}
+		return formatted(text, err)
+	}
+}
 
 // ptr returns a pointer to v, for the optional fields of the SDK types.
 func ptr[T any](v T) *T { return &v }

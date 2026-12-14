@@ -8,8 +8,10 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	graphann "github.com/graphann/graphann-client-go"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -50,13 +52,25 @@ type failingAPI struct {
 	searchErr, addErr, statsErr, getDocErr, lookupErr, deleteErr error
 	// failAdd, when set, may fail a write after it saw the documents.
 	failAdd func(graphann.AddDocumentsRequest) error
+	// searchErrFor, when set, may fail a search of one index.
+	searchErrFor func(index string) error
+	// onSearch, when set, runs when a search of index starts.
+	onSearch func(index string)
 	// dropMarker models a server that drops the replaced marker but keeps other metadata.
 	dropMarker bool
 }
 
 func (f *failingAPI) Search(ctx context.Context, t, i string, r graphann.SearchRequest) (*graphann.SearchResponse, error) {
+	if f.onSearch != nil {
+		f.onSearch(i)
+	}
 	if f.searchErr != nil {
 		return nil, f.searchErr
+	}
+	if f.searchErrFor != nil {
+		if err := f.searchErrFor(i); err != nil {
+			return nil, err
+		}
 	}
 	return f.fakeAPI.Search(ctx, t, i, r)
 }
@@ -1686,5 +1700,322 @@ func TestDefaultScopeRequestsAreUnchanged(t *testing.T) {
 		if ix != "i_proj" {
 			t.Errorf("a default-scope call searched %q", ix)
 		}
+	}
+}
+
+const (
+	projectRule = "Project builds run with make release"
+	sharedRule  = "Always run gofmt before a commit"
+)
+
+// searchesOf counts the searches of each index id.
+func searchesOf(f *fakeAPI) map[string]int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := map[string]int{}
+	for _, ix := range f.searchIndexes {
+		out[ix]++
+	}
+	return out
+}
+
+func TestRecallSearchesTheSharedIndexOnlyWhenItExists(t *testing.T) {
+	t.Run("no shared index: one search", func(t *testing.T) {
+		h := newHarness(t, func(f *fakeAPI) { seedScored(f, "mem_p0", projectRule, 0.9) })
+		got := toolText(t, h, toolRecall, map[string]any{"query": "builds"})
+		if !strings.Contains(got, projectRule) || strings.Contains(got, sharedMemoryNote) {
+			t.Errorf("recall:\n%s", got)
+		}
+		if want := map[string]int{"i_proj": 1}; !reflect.DeepEqual(searchesOf(h.fake), want) {
+			t.Errorf("searches = %v, want %v", searchesOf(h.fake), want)
+		}
+	})
+	t.Run("shared index: one search each", func(t *testing.T) {
+		h := newHarness(t, func(f *fakeAPI) {
+			seedScored(f, "mem_p0", projectRule, 0.9)
+			seedShared(f, "mem_s0", sharedRule, 0.85)
+		})
+		got := toolText(t, h, toolRecall, map[string]any{"query": "builds"})
+		want := "1. (#0) [score:0.900 scope:project date:undated] " + projectRule + "\n2. (#0) [score:0.850 scope:shared date:undated] " + sharedRule + "\n"
+		if !strings.Contains(got, want) || !strings.Contains(got, sharedMemoryNote) {
+			t.Errorf("recall must hold both results and the header sentence:\n%s", got)
+		}
+		if want := map[string]int{"i_proj": 1, sharedIndexKey: 1}; !reflect.DeepEqual(searchesOf(h.fake), want) {
+			t.Errorf("searches = %v, want %v", searchesOf(h.fake), want)
+		}
+	})
+	t.Run("the two searches run at the same time", func(t *testing.T) {
+		arrived := make(chan struct{}, 2)
+		release := make(chan struct{})
+		h := newFailingHarness(t, func(f *fakeAPI) {
+			seedScored(f, "mem_p0", projectRule, 0.9)
+			seedShared(f, "mem_s0", sharedRule, 0.85)
+		}, func(a *failingAPI) {
+			a.onSearch = func(string) {
+				arrived <- struct{}{}
+				select {
+				case <-release:
+				case <-time.After(5 * time.Second):
+				}
+			}
+		})
+		done := make(chan string)
+		go func() { done <- toolText(t, h, toolRecall, map[string]any{"query": "builds"}) }()
+		for range 2 {
+			select {
+			case <-arrived:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the second search did not start while the first was waiting")
+			}
+		}
+		close(release)
+		if got := <-done; !strings.Contains(got, sharedRule) {
+			t.Errorf("recall:\n%s", got)
+		}
+	})
+	t.Run("recall keeps the rules of each index", func(t *testing.T) {
+		h := newHarness(t, func(f *fakeAPI) {
+			seedScored(f, "mem_p0", projectRule, 0.9)
+			seedScored(f, "mem_p1", "A weak project note", 0.5)
+			seedShared(f, "mem_s0", sharedRule, 0.4)
+			seedShared(f, metadataIDPrefix+"s1", "A retired shared rule", 0.95)
+			sd := sharedDocs(f)
+			sd[1].meta = map[string]any{metaKeySupersededBy: "mem2_x", metaKeySupersededAt: "2026-12-02T00:00:00Z"}
+		})
+		got := toolText(t, h, toolRecall, map[string]any{"query": "builds", "k": 10})
+		if strings.Contains(got, "weak project") || strings.Contains(got, sharedRule) || strings.Contains(got, "retired shared") {
+			t.Errorf("floors and the replaced filter must hold for both indexes:\n%s", got)
+		}
+	})
+	t.Run("at most k results", func(t *testing.T) {
+		h := newHarness(t, func(f *fakeAPI) {
+			for i := range 3 {
+				seedScored(f, fmt.Sprintf("mem_p%d", i), fmt.Sprintf("project rule %d", i), 0.9-float32(i)/100)
+				seedShared(f, fmt.Sprintf("mem_s%d", i), fmt.Sprintf("shared rule %d", i), 0.85-float32(i)/100)
+			}
+		})
+		got := toolText(t, h, toolRecall, map[string]any{"query": "rule", "k": 4})
+		if n := strings.Count(got, "(#"); n != 4 {
+			t.Errorf("results = %d, want 4:\n%s", n, got)
+		}
+	})
+}
+
+func TestSameStatementInProjectAndShared(t *testing.T) {
+	h := newHarness(t, func(f *fakeAPI) {
+		seedScored(f, "mem_p0", "Use tabs in Go files", 0.9)
+		seedShared(f, "mem_s7", "use tabs in go files.", 0.88)
+		seedShared(f, "mem_s8", "Commit messages are conventional", 0.8)
+	})
+	got := toolText(t, h, toolRecall, map[string]any{"query": "tabs"})
+	if strings.Count(got, "tabs in Go files")+strings.Count(got, "tabs in go files") != 1 {
+		t.Errorf("one statement must show once:\n%s", got)
+	}
+	if !strings.Contains(got, "(#0) [score:0.900 scope:project date:undated also-shared:#0] Use tabs in Go files") {
+		t.Errorf("the project result must name the shared copy:\n%s", got)
+	}
+	if !strings.Contains(got, "Commit messages are conventional") {
+		t.Errorf("other shared results stay:\n%s", got)
+	}
+}
+
+func TestSharedSearchFailureDoesNotFailTheRead(t *testing.T) {
+	seed := func(f *fakeAPI) {
+		seedScored(f, "mem_p0", projectRule, 0.9)
+		seedShared(f, "mem_s0", sharedRule, 0.85)
+	}
+	fail := func(a *failingAPI) {
+		a.searchErrFor = func(ix string) error {
+			if ix == sharedIndexKey {
+				return errors.New("shared down")
+			}
+			return nil
+		}
+	}
+	for _, c := range []struct {
+		args map[string]any
+		tool string
+	}{
+		{map[string]any{"query": "builds"}, toolRecall},
+		{map[string]any{"query": "builds", "scope": "all"}, toolSearch},
+	} {
+		t.Run(c.tool, func(t *testing.T) {
+			h := newFailingHarness(t, seed, fail)
+			res, err := h.call(t, c.tool, c.args)
+			if err != nil || res.IsError {
+				t.Fatalf("err=%v res=%+v", err, res)
+			}
+			text := resultText(t, res)
+			if !strings.Contains(text, projectRule) || !strings.HasSuffix(text, sharedUnreadable) || strings.Contains(text, "shared down") {
+				t.Errorf("want the project result and the fixed line, without the cause:\n%s", text)
+			}
+		})
+	}
+	t.Run("a project failure is an error", func(t *testing.T) {
+		h := newFailingHarness(t, seed, func(a *failingAPI) {
+			a.searchErrFor = func(ix string) error {
+				if ix == "i_proj" {
+					return errors.New("project down")
+				}
+				return nil
+			}
+		})
+		res, _ := h.call(t, toolRecall, map[string]any{"query": "builds"})
+		if !res.IsError {
+			t.Error("a failed project search must be an error result")
+		}
+	})
+	t.Run("scope shared alone fails when the shared search fails", func(t *testing.T) {
+		h := newFailingHarness(t, seed, fail)
+		res, _ := h.call(t, toolSearch, map[string]any{"query": "builds", "scope": "shared"})
+		if !res.IsError {
+			t.Error("want an error result")
+		}
+	})
+}
+
+func TestSearchAndListScopes(t *testing.T) {
+	seed := func(f *fakeAPI) {
+		seedDoc(f, "mem_p0", projectRule)
+		seedShared(f, "mem_s0", sharedRule, -1)
+	}
+	t.Run("search default reads the project only", func(t *testing.T) {
+		h := newHarness(t, seed)
+		got := toolText(t, h, toolSearch, map[string]any{"query": "gofmt commit builds make release"})
+		if strings.Contains(got, sharedRule) || !reflect.DeepEqual(searchesOf(h.fake), map[string]int{"i_proj": 1}) {
+			t.Errorf("searches = %v:\n%s", searchesOf(h.fake), got)
+		}
+	})
+	t.Run("search shared reads the shared index only", func(t *testing.T) {
+		h := newHarness(t, seed)
+		got := toolText(t, h, toolSearch, map[string]any{"query": "gofmt commit builds make release", "scope": "shared"})
+		if strings.Contains(got, projectRule) || !strings.Contains(got, "scope:shared") || !reflect.DeepEqual(searchesOf(h.fake), map[string]int{sharedIndexKey: 1}) {
+			t.Errorf("searches = %v:\n%s", searchesOf(h.fake), got)
+		}
+	})
+	t.Run("search all merges both", func(t *testing.T) {
+		h := newHarness(t, seed)
+		got := toolText(t, h, toolSearch, map[string]any{"query": "gofmt commit builds make release", "scope": "all"})
+		if !strings.Contains(got, projectRule) || !strings.Contains(got, sharedRule) || !strings.Contains(got, sharedMemoryNote) {
+			t.Errorf("want both:\n%s", got)
+		}
+		if want := map[string]int{"i_proj": 1, sharedIndexKey: 1}; !reflect.DeepEqual(searchesOf(h.fake), want) {
+			t.Errorf("searches = %v", searchesOf(h.fake))
+		}
+	})
+	t.Run("search all without a shared index is one search", func(t *testing.T) {
+		h := newHarness(t, func(f *fakeAPI) { seedDoc(f, "mem_p0", projectRule) })
+		toolText(t, h, toolSearch, map[string]any{"query": "builds", "scope": "all"})
+		if !reflect.DeepEqual(searchesOf(h.fake), map[string]int{"i_proj": 1}) {
+			t.Errorf("searches = %v", searchesOf(h.fake))
+		}
+	})
+	t.Run("list_recent shared walks the shared index", func(t *testing.T) {
+		h := newHarness(t, seed)
+		got := toolText(t, h, toolListRecent, map[string]any{"scope": "shared"})
+		if !strings.Contains(got, sharedRule) || strings.Contains(got, projectRule) || !strings.Contains(got, "scope:shared") || !strings.Contains(got, sharedMemoryNote) {
+			t.Errorf("list:\n%s", got)
+		}
+	})
+	t.Run("list_recent default is unchanged", func(t *testing.T) {
+		h := newHarness(t, seed)
+		before := requestsOf(h.fake)
+		got := toolText(t, h, toolListRecent, nil)
+		after := requestsOf(h.fake)
+		if strings.Contains(got, sharedRule) || after["GetLiveStats"]-before["GetLiveStats"] != 1 || after["GetDocument"]-before["GetDocument"] != 1 {
+			t.Errorf("requests = %v -> %v:\n%s", before, after, got)
+		}
+	})
+	t.Run("invalid scopes", func(t *testing.T) {
+		h := newHarness(t, seed)
+		for tool, args := range map[string]map[string]any{
+			toolSearch:     {"query": "x", "scope": "everything"},
+			toolListRecent: {"scope": "all"},
+		} {
+			res, _ := h.call(t, tool, args)
+			want := "scope must be project, shared or all"
+			if tool == toolListRecent {
+				want = "scope must be project or shared"
+			}
+			if !res.IsError || !strings.Contains(resultText(t, res), want) {
+				t.Errorf("%s: res = %+v, want %q", tool, res, want)
+			}
+		}
+	})
+}
+
+// A project must never read the memory of another project, only the shared index.
+func TestProjectsAreIsolated(t *testing.T) {
+	const projects = 10
+	f := newFake()
+	shared := []string{"Always run gofmt before a commit", "Use conventional commits for messages", "Never commit a secret key"}
+	for i, s := range shared {
+		seedShared(f, fmt.Sprintf("mem_s%d", i), s, -1)
+	}
+	mems := make([]*Memory, projects)
+	for p := range projects {
+		slug := fmt.Sprintf("p%d", p)
+		f.own("i_" + slug)
+		mems[p] = NewMemory(f, testTenant, slug)
+		for n := range 5 {
+			text := fmt.Sprintf("project%d note%d covers topic%d%d only", p, n, p, n)
+			ix := f.docsOf("i_" + slug)
+			*ix = append(*ix, &fakeDoc{externalID: fmt.Sprintf("mem_%d_%d", p, n), chunks: []string{text}})
+		}
+	}
+	for p, mem := range mems {
+		ownQuery := fmt.Sprintf("project%d note%d covers topic%d%d only", p, 2, p, 2)
+		query := ownQuery + " " + strings.Join(shared, " ")
+		cs := newSessionFor(t, mem, "")
+		h := &harness{fake: f, mem: mem, cs: cs}
+		before := len(f.searchIndexes)
+		for _, c := range []struct {
+			args map[string]any
+			tool string
+		}{
+			{map[string]any{"query": query, "k": recallMaxK}, toolRecall},
+			{map[string]any{"query": query, "scope": "all", "k": searchMaxK}, toolSearch},
+		} {
+			text := toolText(t, h, c.tool, c.args)
+			for q := range projects {
+				if q != p && strings.Contains(text, fmt.Sprintf("project%d ", q)) {
+					t.Errorf("project %d, %s: result of project %d:\n%s", p, c.tool, q, text)
+				}
+			}
+			if !strings.Contains(text, ownQuery) {
+				t.Errorf("project %d, %s: own memory missing:\n%s", p, c.tool, text)
+			}
+			for _, s := range shared {
+				if line := lineWith(text, "] "+s); !strings.Contains(line, "scope:shared") {
+					t.Errorf("project %d, %s: shared memory %q missing or unlabelled: %q", p, c.tool, s, line)
+				}
+			}
+		}
+		for _, ix := range f.searchIndexes[before:] {
+			if ix != "i_p"+strconv.Itoa(p) && ix != sharedIndexKey {
+				t.Errorf("project %d searched %q", p, ix)
+			}
+		}
+	}
+}
+
+func TestSharedRequestCountsWithoutASharedIndex(t *testing.T) {
+	h := newHarness(t, func(f *fakeAPI) { seedDoc(f, "mem_p0", projectRule) })
+	for _, tool := range []struct {
+		args map[string]any
+		name string
+	}{
+		{map[string]any{"query": "builds"}, toolRecall},
+		{map[string]any{"query": "builds"}, toolSearch},
+		{nil, toolListRecent},
+	} {
+		before := len(h.fake.searches)
+		toolText(t, h, tool.name, tool.args)
+		if tool.name != toolListRecent && len(h.fake.searches)-before != 1 {
+			t.Errorf("%s made %d searches, want 1", tool.name, len(h.fake.searches)-before)
+		}
+	}
+	if _, ok := h.fake.indexes[sharedIndexKey]; ok {
+		t.Error("a read must not create the shared index")
 	}
 }

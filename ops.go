@@ -113,7 +113,9 @@ type Hit struct {
 	// Meta is set when the memory was written in metadata mode.
 	Meta *memoryMeta
 	// Replaced is set when the memory carries the replaced marker, in either format.
-	Replaced   *replacedMark
+	Replaced *replacedMark
+	// AlsoShared is the document id of a shared memory that states the same as this project memory.
+	AlsoShared *int
 	ChunkID    string
 	Text       string
 	Scope      string
@@ -195,6 +197,9 @@ func collapseByDoc(hits []Hit) []Hit {
 // errBadScope is the error of a scope that is neither project nor shared.
 var errBadScope = errors.New("scope must be project or shared")
 
+// errBadSearchScope is the error of a search scope outside project, shared and all.
+var errBadSearchScope = errors.New("scope must be project, shared or all")
+
 // errNoShared means no shared index exists yet, so there is nothing to read.
 var errNoShared = errors.New("no shared memory exists yet: store one with scope shared first")
 
@@ -228,6 +233,65 @@ func (m *Memory) tag(hits []Hit) []Hit {
 		}
 	}
 	return hits
+}
+
+// QueryAcross searches the project and, when it exists, the shared index, at the same time. It
+// merges the two lists by score and returns at most k hits. A shared hit that states the same as a
+// project hit is dropped, and the project hit names it. A failed shared search is not an error: the
+// project hits come back and shared is false. Call it after Ensure. Without a shared index it makes
+// the one search that Query makes.
+func (m *Memory) QueryAcross(ctx context.Context, q string, k int, o queryOpts) (hits []Hit, sharedFailed bool, err error) {
+	s := m.sharedMemory()
+	if s == nil {
+		hits, err = m.Query(ctx, q, k, o)
+		return hits, false, err
+	}
+	var (
+		wg           sync.WaitGroup
+		proj, shared []Hit
+		projErr      error
+		sharedErr    error
+	)
+	wg.Add(2)
+	go func() { defer wg.Done(); proj, projErr = m.Query(ctx, q, k, o) }()
+	go func() { defer wg.Done(); shared, sharedErr = s.Query(ctx, q, k, o) }()
+	wg.Wait()
+	if projErr != nil {
+		return nil, false, projErr
+	}
+	if sharedErr != nil {
+		log.Printf("shared search failed: %v", sharedErr)
+		return proj, true, nil
+	}
+	return mergeScopes(proj, shared, k), false, nil
+}
+
+// mergeScopes merges two ranked lists by score, project first on a tie, and keeps at most k. A
+// shared hit with the same statement as a project hit is left out, and the project hit records the
+// document id of the shared one.
+func mergeScopes(proj, shared []Hit, k int) []Hit {
+	merged := slices.Clone(proj)
+	for _, sh := range shared {
+		dup := false
+		for i := range proj {
+			if sameStatement(proj[i].body(), sh.body()) {
+				if sh.HasDoc && merged[i].AlsoShared == nil {
+					id := sh.DocID
+					merged[i].AlsoShared = &id
+				}
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			merged = append(merged, sh)
+		}
+	}
+	sort.SliceStable(merged, func(i, j int) bool { return merged[i].Score > merged[j].Score })
+	if len(merged) > k {
+		merged = merged[:k]
+	}
+	return merged
 }
 
 // Query searches memory and returns at most k hits.

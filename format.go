@@ -27,8 +27,11 @@ const (
 
 	scopeProject = "project"
 	scopeShared  = "shared"
+	scopeAll     = "all"
 	// sharedMemoryNote goes into the header of a block that holds a shared memory.
 	sharedMemoryNote = "A shared memory was stored from a different project. It can be wrong for this project."
+	// sharedUnreadable follows a result when the search of the shared index failed.
+	sharedUnreadable = "The shared memory could not be read, so only the memories of this project are shown."
 	// forgetSharedWarning follows the reply that deletes a shared memory.
 	forgetSharedWarning = "This was a shared memory: every project of the user has lost it."
 	undatedLabel        = "undated"
@@ -173,6 +176,9 @@ func entry(h Hit, limit int, extra ...string) string {
 	}
 	segs := append(make([]string, 0, len(extra)+5), extra...)
 	segs = append(segs, "scope:"+scope, "date:"+date)
+	if h.AlsoShared != nil {
+		segs = append(segs, fmt.Sprintf("also-shared:#%d", *h.AlsoShared))
+	}
 	if h.Replaced != nil {
 		segs = append(segs, replacedSeg)
 		if h.Replaced.HasByDoc {
