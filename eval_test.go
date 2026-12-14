@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"text/tabwriter"
@@ -166,14 +167,19 @@ func TestEvalRetrieval(t *testing.T) {
 	}
 
 	configs := []evalConfig{
-		{"DEFAULT (tools)", defaultQueryOpts},
+		{"DEFAULT (tools)", defaultRecallConfig().opts()},
 		{"baseline raw dense", queryOpts{}},
 		{"collapse", queryOpts{Collapse: true}},
 		{"collapse+hybrid", queryOpts{Collapse: true, Hybrid: true}},
 		{"hybrid", queryOpts{Hybrid: true}},
 	}
-	for _, floor := range []float64{0.25, 0.3, 0.35, 0.4, 0.45} {
+	for _, floor := range []float64{0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.9} {
 		configs = append(configs, evalConfig{fmt.Sprintf("collapse floor=%.2f", floor), queryOpts{Collapse: true, MinScore: floor}})
+	}
+	for _, x := range []float64{-12, -11, -10, -9, -8.94, -8.5, -8, -7.5, -7, -6.5901, -6, -5, 0} {
+		o := defaultRecallConfig().opts()
+		o.MinRerank = x
+		configs = append(configs, evalConfig{fmt.Sprintf("recall rerank>=%.4f", x), o})
 	}
 	for _, c := range configs {
 		mrr, r1, junk, multi, distinct, missed := scoreConfig(t, ctx, m, docKey, c.opts)
@@ -275,9 +281,16 @@ type setHit struct {
 // setOutcome is what one query returned, reduced to memory keys and scores.
 type setOutcome struct {
 	keys      []string
+	scores    []hitScore
 	top       float64
 	rerank    float64
 	hasRerank bool
+}
+
+// hitScore is the dense and rerank score of one returned result.
+type hitScore struct {
+	dense, rerank float64
+	hasRerank     bool
 }
 
 // setConfig is a named retrieval configuration. required configurations fail the test.
@@ -290,7 +303,7 @@ type setConfig struct {
 func plainHits(hits []Hit) []setHit {
 	out := make([]setHit, len(hits))
 	for i, h := range hits {
-		out[i] = setHit{Hit: h}
+		out[i] = setHit{Hit: h, rerank: h.Rerank, hasRerank: h.HasRerank}
 	}
 	return out
 }
@@ -334,6 +347,22 @@ func evalSetConfigs() []setConfig {
 			hits, err := m.Query(ctx, text, evalSetK, defaultQueryOpts)
 			return plainHits(hits), err
 		}},
+		{id: "recall", name: "RECALL (tools)", required: true, run: func(ctx context.Context, m *Memory, text string) ([]setHit, error) {
+			hits, err := m.Query(ctx, text, evalSetK, defaultRecallConfig().opts())
+			return plainHits(hits), err
+		}},
+		{id: "recall-ungated", name: "recall, rerank requested, no rerank floor", required: true, run: func(ctx context.Context, m *Memory, text string) ([]setHit, error) {
+			o := defaultRecallConfig().opts()
+			o.MinRerank = -math.MaxFloat64
+			hits, err := m.Query(ctx, text, evalSetK, o)
+			return plainHits(hits), err
+		}},
+		{id: "recall-dense", name: "recall, dense floor only", required: true, run: func(ctx context.Context, m *Memory, text string) ([]setHit, error) {
+			o := defaultRecallConfig().opts()
+			o.Rerank = false
+			hits, err := m.Query(ctx, text, evalSetK, o)
+			return plainHits(hits), err
+		}},
 		{id: "dense-nofloor", name: "dense, no floor", required: true, run: func(ctx context.Context, m *Memory, text string) ([]setHit, error) {
 			hits, err := m.Query(ctx, text, evalSetK, queryOpts{})
 			return plainHits(hits), err
@@ -355,6 +384,7 @@ func toOutcome(hits []setHit, keyOf map[int]string) setOutcome {
 			}
 		}
 		o.keys = append(o.keys, key)
+		o.scores = append(o.scores, hitScore{dense: h.Score, rerank: h.rerank, hasRerank: h.hasRerank})
 	}
 	if len(hits) > 0 {
 		o.top, o.rerank, o.hasRerank = hits[0].Score, hits[0].rerank, hits[0].hasRerank
@@ -711,12 +741,15 @@ func TestEvalSet(t *testing.T) {
 
 	configs := evalSetConfigs()
 	outcomes := map[string][]setOutcome{}
+	latency := map[string][]time.Duration{}
 	var ran []setConfig
 	for _, c := range configs {
 		outs := make([]setOutcome, len(qs))
 		failed := false
 		for i, q := range qs {
+			began := time.Now()
 			hits, err := c.run(ctx, mems[q.project], q.text)
+			latency[c.id] = append(latency[c.id], time.Since(began))
 			if err != nil {
 				if c.required {
 					t.Fatalf("config %s query %s: %v", c.id, q.id, err)
@@ -762,6 +795,129 @@ func TestEvalSet(t *testing.T) {
 		}
 	}
 	fmt.Print("\n" + summaryTable(rows))
+	for _, p := range reportParts(part) {
+		pq, base := partSubset(p, qs, outcomes["default-tools"])
+		_, rec := partSubset(p, qs, outcomes["recall"])
+		m := recallMetrics(pq, base, rec)
+		printLines(m.lines(p))
+		for _, id := range []string{"recall", "recall-ungated"} {
+			_, recQ := partSubset(p, qs, outcomes[id])
+			printLines(recallQueryLines(p, id, pq, recQ))
+		}
+		if p == partDev {
+			m.check(t)
+		}
+	}
+	for _, c := range ran {
+		fmt.Println(latencyLine(c.id, latency[c.id]))
+	}
+}
+
+const (
+	// recallMaxJunk is the largest share of unanswered dev queries that may return a result.
+	recallMaxJunk = 0.25
+	msPerSecond   = 1000
+)
+
+// recallScore is the outcome of the recall configuration against the baseline on one part.
+type recallScore struct {
+	weakDense, weakRerank float64
+	junk, mrr             float64
+	lost, nPassing        int
+	nResults, nWeak       int
+}
+
+// recallMetrics scores recall. lost counts answered queries for which the baseline returned an
+// expected memory and recall returns none of the expected memories that the baseline returned.
+func recallMetrics(qs []setQuery, base, rec []setOutcome) recallScore {
+	s := recallScore{weakDense: math.Inf(-1), weakRerank: math.Inf(-1)}
+	g := scoreGroup(qs, rec)
+	s.junk, s.mrr = g.junk, g.mrr
+	for i, q := range qs {
+		for _, sc := range rec[i].scores {
+			h := markWeak([]Hit{{Score: sc.dense, Rerank: sc.rerank, HasRerank: sc.hasRerank}})[0]
+			s.nResults++
+			if h.Weak {
+				s.nWeak++
+			}
+		}
+		if len(q.want) == 0 {
+			if len(rec[i].keys) > 0 {
+				s.nPassing++
+				for _, sc := range rec[i].scores {
+					s.weakDense = math.Max(s.weakDense, sc.dense)
+					if sc.hasRerank {
+						s.weakRerank = math.Max(s.weakRerank, sc.rerank)
+					}
+				}
+			}
+			continue
+		}
+		var kept []string
+		for _, w := range q.want {
+			if rankOf(base[i].keys, w) > 0 {
+				kept = append(kept, w)
+			}
+		}
+		if len(kept) == 0 {
+			continue
+		}
+		found := false
+		for _, w := range kept {
+			found = found || rankOf(rec[i].keys, w) > 0
+		}
+		if !found {
+			s.lost++
+		}
+	}
+	return s
+}
+
+func (s recallScore) lines(part string) []string {
+	return []string{
+		fmt.Sprintf("EVALSET %s recall-metrics junk=%.4f lost=%d dev_mrr=%.4f", part, s.junk, s.lost, s.mrr),
+		fmt.Sprintf("EVALSET %s recall-weak results=%d weak=%d", part, s.nResults, s.nWeak),
+		fmt.Sprintf("EVALSET %s recall-unanswered-pass n=%d max_dense=%.4f max_rerank=%.4f", part, s.nPassing, s.weakDense, s.weakRerank),
+	}
+}
+
+// check fails the test when the recall thresholds no longer hold on the dev part.
+func (s recallScore) check(t *testing.T) {
+	t.Helper()
+	if s.junk > recallMaxJunk {
+		t.Errorf("recall junk = %.3f, want <= %.2f", s.junk, recallMaxJunk)
+	}
+	if s.lost > 0 {
+		t.Errorf("recall lost %d answered queries, want 0", s.lost)
+	}
+}
+
+// latencyLine prints the median and the maximum of one configuration.
+func latencyLine(id string, ds []time.Duration) string {
+	if len(ds) == 0 {
+		return fmt.Sprintf("EVALSET latency %s n=0", id)
+	}
+	sorted := slices.Clone(ds)
+	slices.Sort(sorted)
+	med := sorted[len(sorted)/2]
+	if len(sorted)%2 == 0 {
+		med = (sorted[len(sorted)/2-1] + sorted[len(sorted)/2]) / 2
+	}
+	ms := func(d time.Duration) float64 { return d.Seconds() * msPerSecond }
+	return fmt.Sprintf("EVALSET latency %s n=%d median_ms=%.1f max_ms=%.1f", id, len(ds), ms(med), ms(sorted[len(sorted)-1]))
+}
+
+// recallQueryLines prints the scores of the returned results of each recall query.
+func recallQueryLines(part, cfg string, qs []setQuery, outs []setOutcome) []string {
+	var lines []string
+	for i, q := range qs {
+		var parts []string
+		for j, sc := range outs[i].scores {
+			parts = append(parts, fmt.Sprintf("%s:%.4f/%.4f", outs[i].keys[j], sc.dense, sc.rerank))
+		}
+		lines = append(lines, fmt.Sprintf("EVALSET %s %s-query id=%s class=%s want=%s results=%s", part, cfg, q.id, q.class, strings.Join(q.want, "+"), strings.Join(parts, ",")))
+	}
+	return lines
 }
 
 func printLines(lines []string) {
@@ -780,4 +936,60 @@ func partSubset(part string, qs []setQuery, outs []setOutcome) ([]setQuery, []se
 		}
 	}
 	return pq, po
+}
+
+func TestRecallMetrics(t *testing.T) {
+	answered := setQuery{id: "a", want: []string{"k1"}}
+	empty := setQuery{id: "e"}
+	out := func(keys ...string) setOutcome {
+		o := setOutcome{keys: keys}
+		for range keys {
+			o.scores = append(o.scores, hitScore{dense: 0.9})
+		}
+		return o
+	}
+	tests := []struct {
+		name                   string
+		qs                     []setQuery
+		base, rec              []setOutcome
+		wantJunk, wantMRR      float64
+		wantLost, wantNPassing int
+		wantResults            int
+	}{
+		{"recall keeps the answer and rejects the empty query", []setQuery{answered, empty}, []setOutcome{out("k1"), out("x")}, []setOutcome{out("k1"), out()}, 0, 1, 0, 0, 1},
+		{"recall loses an answer the baseline returned", []setQuery{answered}, []setOutcome{out("k1")}, []setOutcome{out()}, 0, 0, 1, 0, 0},
+		{"an answer the baseline missed is not lost", []setQuery{answered}, []setOutcome{out("x")}, []setOutcome{out()}, 0, 0, 0, 0, 0},
+		{"an empty query that returns a result is junk", []setQuery{empty}, []setOutcome{out("x")}, []setOutcome{out("x", "y")}, 1, 0, 0, 1, 2},
+		{"mrr uses the best rank", []setQuery{answered}, []setOutcome{out("k1")}, []setOutcome{out("x", "k1")}, 0, 0.5, 0, 0, 2},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := recallMetrics(tc.qs, tc.base, tc.rec)
+			if s.junk != tc.wantJunk || s.mrr != tc.wantMRR || s.lost != tc.wantLost || s.nPassing != tc.wantNPassing {
+				t.Errorf("junk=%v mrr=%v lost=%d passing=%d, want %v %v %d %d", s.junk, s.mrr, s.lost, s.nPassing, tc.wantJunk, tc.wantMRR, tc.wantLost, tc.wantNPassing)
+			}
+			if s.nResults != tc.wantResults {
+				t.Errorf("results = %d, want %d", s.nResults, tc.wantResults)
+			}
+		})
+	}
+}
+
+func TestLatencyLine(t *testing.T) {
+	ms := time.Millisecond
+	tests := []struct {
+		name, want string
+		in         []time.Duration
+	}{
+		{"odd count", "EVALSET latency c n=3 median_ms=2.0 max_ms=3.0", []time.Duration{3 * ms, ms, 2 * ms}},
+		{"even count averages the middle two", "EVALSET latency c n=4 median_ms=2.5 max_ms=10.0", []time.Duration{ms, 2 * ms, 3 * ms, 10 * ms}},
+		{"empty", "EVALSET latency c n=0", nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := latencyLine("c", tc.in); got != tc.want {
+				t.Errorf("line = %q, want %q", got, tc.want)
+			}
+		})
+	}
 }
