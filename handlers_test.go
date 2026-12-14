@@ -1,0 +1,849 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+
+	graphann "github.com/graphann/graphann-client-go"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+const (
+	toolStore      = "memory_store"
+	toolSearch     = "memory_search"
+	toolRecall     = "memory_recall"
+	toolForget     = "memory_forget"
+	toolRelated    = "memory_related"
+	toolListRecent = "memory_list_recent"
+
+	testTenant = "u-claude"
+	testIndex  = "proj"
+	// testIndexID is the index id the fake assigns to testIndex.
+	testIndexID = "i_proj"
+
+	// scoreHigh clears the forget confidence; scoreMid clears the recall floor only.
+	scoreHigh = 0.95
+	scoreMid  = 0.6
+	scoreLow  = 0.2
+
+	fanoutFactor = 4 // oversample in ops.go, restated so a change there is noticed
+)
+
+var errBackend = errors.New("backend down")
+
+var allToolNames = []string{toolStore, toolSearch, toolRecall, toolForget, toolRelated, toolListRecent}
+
+// failingAPI wraps the fake and fails the calls whose error field is set.
+type failingAPI struct {
+	*fakeAPI
+	searchErr, addErr, statsErr, getDocErr error
+}
+
+func (f *failingAPI) Search(ctx context.Context, t, i string, r graphann.SearchRequest) (*graphann.SearchResponse, error) {
+	if f.searchErr != nil {
+		return nil, f.searchErr
+	}
+	return f.fakeAPI.Search(ctx, t, i, r)
+}
+
+func (f *failingAPI) AddDocuments(ctx context.Context, t, i string, r graphann.AddDocumentsRequest) (*graphann.AddDocumentsResponse, error) {
+	if f.addErr != nil {
+		return nil, f.addErr
+	}
+	return f.fakeAPI.AddDocuments(ctx, t, i, r)
+}
+
+func (f *failingAPI) GetLiveStats(ctx context.Context, t, i string) (*graphann.LiveStatsResponse, error) {
+	if f.statsErr != nil {
+		return nil, f.statsErr
+	}
+	return f.fakeAPI.GetLiveStats(ctx, t, i)
+}
+
+func (f *failingAPI) GetDocument(ctx context.Context, t, i string, id int) (*graphann.DocumentResponse, error) {
+	if f.getDocErr != nil {
+		return nil, f.getDocErr
+	}
+	return f.fakeAPI.GetDocument(ctx, t, i, id)
+}
+
+// harness is a full MCP server wired like main.go, with an in-memory client session.
+type harness struct {
+	fake *fakeAPI
+	mem  *Memory
+	cs   *mcp.ClientSession
+}
+
+// newServerSession registers the six tools over api and returns a connected client session.
+func newServerSession(t *testing.T, api graphAPI) (*Memory, *mcp.ClientSession) {
+	t.Helper()
+	mem := NewMemory(api, testTenant, testIndex)
+	server := mcp.NewServer(&mcp.Implementation{Name: "graphann-memory", Version: serverVersion}, nil)
+	registerStore(server, mem)
+	registerSearch(server, mem)
+	registerRecall(server, mem)
+	registerForget(server, mem)
+	registerListRecent(server, mem)
+	registerRelated(server, mem)
+
+	ctx := context.Background()
+	serverT, clientT := mcp.NewInMemoryTransports()
+	ss, err := server.Connect(ctx, serverT, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil).Connect(ctx, clientT, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = cs.Close()
+		_ = ss.Close()
+	})
+	return mem, cs
+}
+
+// newHarness builds a server over a fresh fake, seeded before the first tool call.
+func newHarness(t *testing.T, seed func(*fakeAPI)) *harness {
+	t.Helper()
+	f := newFake()
+	if seed != nil {
+		seed(f)
+	}
+	mem, cs := newServerSession(t, f)
+	return &harness{fake: f, mem: mem, cs: cs}
+}
+
+// newFailingHarness builds a server over a fake wrapped by a failingAPI configured by cfg.
+func newFailingHarness(t *testing.T, seed func(*fakeAPI), cfg func(*failingAPI)) *harness {
+	t.Helper()
+	f := newFake()
+	if seed != nil {
+		seed(f)
+	}
+	api := &failingAPI{fakeAPI: f}
+	cfg(api)
+	mem, cs := newServerSession(t, api)
+	return &harness{fake: f, mem: mem, cs: cs}
+}
+
+// seedDoc appends a document to the fake and returns its document id. An empty ext
+// stores a document without an external id.
+func seedDoc(f *fakeAPI, ext, text string) int {
+	f.docs = append(f.docs, &fakeDoc{externalID: ext, chunks: []string{text}})
+	return len(f.docs) - 1
+}
+
+// seedScored seeds a document and forces the score the fake gives its chunk.
+func seedScored(f *fakeAPI, ext, text string, score float32) int {
+	f.scores[text] = score
+	return seedDoc(f, ext, text)
+}
+
+func (h *harness) call(t *testing.T, tool string, args map[string]any) (*mcp.CallToolResult, error) {
+	t.Helper()
+	return h.cs.CallTool(context.Background(), &mcp.CallToolParams{Name: tool, Arguments: args})
+}
+
+// resultText returns the single text block of a tool result.
+func resultText(t *testing.T, res *mcp.CallToolResult) string {
+	t.Helper()
+	if len(res.Content) != 1 {
+		t.Fatalf("content blocks = %d, want 1", len(res.Content))
+	}
+	tc, ok := res.Content[0].(*mcp.TextContent)
+	if !ok {
+		t.Fatalf("content type = %T, want *mcp.TextContent", res.Content[0])
+	}
+	return tc.Text
+}
+
+func liveDocs(f *fakeAPI) int {
+	n := 0
+	for _, d := range f.docs {
+		if !d.deleted {
+			n++
+		}
+	}
+	return n
+}
+
+func lastSearch(t *testing.T, f *fakeAPI) graphann.SearchRequest {
+	t.Helper()
+	if len(f.searches) == 0 {
+		t.Fatal("backend saw no search")
+	}
+	return f.searches[len(f.searches)-1]
+}
+
+// toolCase is one tool call and what an agent must see from it.
+type toolCase struct {
+	name string
+	// seed fills the fake before the server starts.
+	seed func(*fakeAPI)
+	// fail, when set, wraps the fake in a failingAPI configured by it.
+	fail func(*failingAPI)
+	args map[string]any
+	// wantToolErr expects a result with IsError set.
+	wantToolErr bool
+	contains    []string
+	absent      []string
+	// check asserts the effect on the backend.
+	check func(t *testing.T, f *fakeAPI)
+}
+
+func runToolCases(t *testing.T, tool string, cases []toolCase) {
+	t.Helper()
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var h *harness
+			if c.fail != nil {
+				h = newFailingHarness(t, c.seed, c.fail)
+			} else {
+				h = newHarness(t, c.seed)
+			}
+			res, err := h.call(t, tool, c.args)
+			if err != nil {
+				t.Fatalf("CallTool: protocol error: %v", err)
+			}
+			text := resultText(t, res)
+			if res.IsError != c.wantToolErr {
+				t.Fatalf("IsError = %v, want %v; text: %q", res.IsError, c.wantToolErr, text)
+			}
+			for _, s := range c.contains {
+				if !strings.Contains(text, s) {
+					t.Errorf("text missing %q; got:\n%s", s, text)
+				}
+			}
+			for _, s := range c.absent {
+				if strings.Contains(text, s) {
+					t.Errorf("text must not contain %q; got:\n%s", s, text)
+				}
+			}
+			if c.check != nil {
+				c.check(t, h.fake)
+			}
+		})
+	}
+}
+
+func TestListTools_ExactlySixTools(t *testing.T) {
+	h := newHarness(t, nil)
+	res, err := h.cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	got := make([]string, 0, len(res.Tools))
+	for _, tool := range res.Tools {
+		got = append(got, tool.Name)
+		if tool.Description == "" {
+			t.Errorf("tool %s has no description", tool.Name)
+		}
+	}
+	slices.Sort(got)
+	want := slices.Sorted(slices.Values(allToolNames))
+	if !slices.Equal(got, want) {
+		t.Errorf("tools = %v, want %v", got, want)
+	}
+}
+
+func TestMemoryStore(t *testing.T) {
+	const dupText = "the user prefers tabs over spaces"
+	runToolCases(t, toolStore, []toolCase{
+		{
+			name: "adds one document with encoded prefix and mem_ id",
+			args: map[string]any{
+				"text": "Use ArgoCD for deploys", "kind": "Decision",
+				"tags": []string{"Infra", "K8s"}, "source": "chat",
+			},
+			contains: []string{"Stored memory chunk-0 in index " + testIndexID},
+			check: func(t *testing.T, f *fakeAPI) {
+				if len(f.docs) != 1 {
+					t.Fatalf("docs = %d, want 1", len(f.docs))
+				}
+				d := f.docs[0]
+				if !strings.HasPrefix(d.externalID, memoryIDPrefix) {
+					t.Errorf("external id = %q, want %q prefix", d.externalID, memoryIDPrefix)
+				}
+				const want = "[kind:decision tags:infra,k8s source:chat] Use ArgoCD for deploys"
+				if len(d.chunks) != 1 || d.chunks[0] != want {
+					t.Errorf("stored text = %q, want %q", d.chunks, want)
+				}
+			},
+		},
+		{
+			name:     "plain text without metadata is stored unprefixed",
+			args:     map[string]any{"text": "  just a note  "},
+			contains: []string{"Stored memory"},
+			check: func(t *testing.T, f *fakeAPI) {
+				if len(f.docs) != 1 || f.docs[0].chunks[0] != "just a note" {
+					t.Errorf("stored = %+v, want one trimmed chunk", f.docs)
+				}
+			},
+		},
+		{
+			name: "duplicate is skipped and not written",
+			seed: func(f *fakeAPI) { seedScored(f, memoryIDPrefix+"old", dupText, scoreHigh) },
+			args: map[string]any{"text": dupText + "."},
+			contains: []string{
+				"Skipped — already stored as memory #0", "similarity 0.95", dupText,
+			},
+			check: func(t *testing.T, f *fakeAPI) {
+				if len(f.docs) != 1 {
+					t.Errorf("docs = %d, want 1 (duplicate must not be written)", len(f.docs))
+				}
+			},
+		},
+		{
+			name: "negated statement is stored despite a high score",
+			seed: func(f *fakeAPI) { seedScored(f, memoryIDPrefix+"old", dupText, scoreHigh) },
+			args: map[string]any{"text": "the user does not prefer tabs over spaces"},
+			contains: []string{
+				"Stored memory",
+			},
+			check: func(t *testing.T, f *fakeAPI) {
+				if len(f.docs) != 2 {
+					t.Errorf("docs = %d, want 2", len(f.docs))
+				}
+			},
+		},
+		{
+			name:        "blank text is a tool error and writes nothing",
+			args:        map[string]any{"text": "   "},
+			wantToolErr: true,
+			contains:    []string{"text is required"},
+			check: func(t *testing.T, f *fakeAPI) {
+				if len(f.docs) != 0 {
+					t.Errorf("docs = %d, want 0", len(f.docs))
+				}
+			},
+		},
+		{
+			name:        "missing text is rejected by schema validation as a tool error",
+			args:        map[string]any{"kind": "fact"},
+			wantToolErr: true,
+			contains:    []string{"missing properties", "text"},
+		},
+		{
+			name:        "backend write failure is a tool error",
+			fail:        func(a *failingAPI) { a.addErr = errBackend },
+			args:        map[string]any{"text": "something to keep"},
+			wantToolErr: true,
+			contains:    []string{"store:", errBackend.Error()},
+		},
+	})
+}
+
+func TestMemorySearch(t *testing.T) {
+	seedThree := func(f *fakeAPI) {
+		seedScored(f, memoryIDPrefix+"a", "tabs over spaces in Go", 0.9)
+		seedScored(f, memoryIDPrefix+"b", "postgres for billing", scoreMid)
+		seedScored(f, memoryIDPrefix+"c", "[kind:fact tags:k8s] cluster runs talos", 0.1)
+	}
+	runToolCases(t, toolSearch, []toolCase{
+		{
+			name: "ranked results with scores, ids and stripped prefix",
+			seed: seedThree,
+			args: map[string]any{"query": "tabs"},
+			contains: []string{
+				`Found 3 memory item(s) for "tabs":`,
+				"1. [score 0.900] tabs over spaces in Go\n   id: #0",
+				"2. [score 0.600] postgres for billing\n   id: #1",
+				"3. [score 0.100] cluster runs talos\n   id: #2",
+			},
+			absent: []string{"kind:fact"},
+		},
+		{
+			name: "k limits the number of results",
+			seed: seedThree,
+			args: map[string]any{"query": "tabs", "k": 2},
+			contains: []string{
+				"Found 2 memory item(s)", "#0", "#1",
+			},
+			absent: []string{"#2"},
+		},
+		{
+			name: "k above the maximum is clamped",
+			seed: seedThree,
+			args: map[string]any{"query": "tabs", "k": 100000},
+			check: func(t *testing.T, f *fakeAPI) {
+				if got, want := lastSearch(t, f).K, searchMaxK; got != want {
+					t.Errorf("backend K = %d, want %d", got, want)
+				}
+			},
+			contains: []string{"Found 3"},
+		},
+		{
+			name: "missing k uses the default",
+			seed: seedThree,
+			args: map[string]any{"query": "tabs"},
+			check: func(t *testing.T, f *fakeAPI) {
+				if got, want := lastSearch(t, f).K, searchDefaultK*fanoutFactor; got != want {
+					t.Errorf("backend K = %d, want %d", got, want)
+				}
+			},
+			contains: []string{"Found 3"},
+		},
+		{
+			name: "negative k falls back to the default",
+			seed: seedThree,
+			args: map[string]any{"query": "tabs", "k": -3},
+			check: func(t *testing.T, f *fakeAPI) {
+				if got, want := lastSearch(t, f).K, searchDefaultK*fanoutFactor; got != want {
+					t.Errorf("backend K = %d, want %d", got, want)
+				}
+			},
+			contains: []string{"Found 3"},
+		},
+		{
+			name:     "empty index returns the no-results text, not an error",
+			args:     map[string]any{"query": "anything"},
+			contains: []string{`No memories found for "anything".`},
+		},
+		{
+			name:        "blank query is a tool error",
+			args:        map[string]any{"query": "  "},
+			wantToolErr: true,
+			contains:    []string{"query is required"},
+		},
+		{
+			name:        "missing query is rejected by schema validation as a tool error",
+			args:        map[string]any{"k": 3},
+			wantToolErr: true,
+			contains:    []string{"missing properties", "query"},
+		},
+		{
+			name:        "backend failure is a tool error",
+			fail:        func(a *failingAPI) { a.searchErr = errBackend },
+			args:        map[string]any{"query": "tabs"},
+			wantToolErr: true,
+			contains:    []string{"search:", errBackend.Error()},
+		},
+	})
+}
+
+func TestMemoryRecall(t *testing.T) {
+	seedMixed := func(f *fakeAPI) {
+		seedScored(f, memoryIDPrefix+"a", "[kind:preference] tabs over spaces", 0.9)
+		seedScored(f, memoryIDPrefix+"b", "postgres for billing", scoreMid)
+		seedScored(f, memoryIDPrefix+"c", "weather is nice", scoreLow)
+	}
+	runToolCases(t, toolRecall, []toolCase{
+		{
+			name: "omits results below the recall floor and strips the prefix",
+			seed: seedMixed,
+			args: map[string]any{"query": "tabs"},
+			contains: []string{
+				"[Memory: 2 relevant item(s)]",
+				"1. (#0) tabs over spaces",
+				"2. (#1) postgres for billing",
+			},
+			absent: []string{"weather", "kind:preference"},
+		},
+		{
+			name: "k limits results",
+			seed: seedMixed,
+			args: map[string]any{"query": "tabs", "k": 1},
+			contains: []string{
+				"[Memory: 1 relevant item(s)]", "(#0)",
+			},
+			absent: []string{"(#1)"},
+		},
+		{
+			name: "k above the maximum is clamped",
+			seed: seedMixed,
+			args: map[string]any{"query": "tabs", "k": 500},
+			check: func(t *testing.T, f *fakeAPI) {
+				if got, want := lastSearch(t, f).K, recallMaxK*fanoutFactor; got != want {
+					t.Errorf("backend K = %d, want %d", got, want)
+				}
+			},
+			contains: []string{"2 relevant"},
+		},
+		{
+			name: "missing k uses the default",
+			seed: seedMixed,
+			args: map[string]any{"query": "tabs"},
+			check: func(t *testing.T, f *fakeAPI) {
+				if got, want := lastSearch(t, f).K, recallDefaultK*fanoutFactor; got != want {
+					t.Errorf("backend K = %d, want %d", got, want)
+				}
+			},
+			contains: []string{"2 relevant"},
+		},
+		{
+			name: "only weak matches yields the no-relevant-items text",
+			seed: func(f *fakeAPI) { seedScored(f, memoryIDPrefix+"c", "weather is nice", scoreLow) },
+			args: map[string]any{"query": "tabs"},
+			contains: []string{
+				`[Memory] no relevant items for "tabs".`,
+			},
+		},
+		{
+			name:        "blank query is a tool error",
+			args:        map[string]any{"query": ""},
+			wantToolErr: true,
+			contains:    []string{"query is required"},
+		},
+		{
+			name:        "backend failure is a tool error",
+			fail:        func(a *failingAPI) { a.searchErr = errBackend },
+			args:        map[string]any{"query": "tabs"},
+			wantToolErr: true,
+			contains:    []string{"recall:", errBackend.Error()},
+		},
+	})
+}
+
+func TestMemoryForget(t *testing.T) {
+	const (
+		tabsText = "tabs over spaces"
+		pgText   = "postgres for billing"
+	)
+	runToolCases(t, toolForget, []toolCase{
+		{
+			name: "by id removes exactly that document",
+			seed: func(f *fakeAPI) {
+				seedDoc(f, memoryIDPrefix+"a", "[kind:fact] first")
+				seedDoc(f, memoryIDPrefix+"b", "[kind:fact] second")
+			},
+			args:     map[string]any{"id": 1},
+			contains: []string{"Forgot memory #1 (1 chunk(s)):", "second"},
+			absent:   []string{"kind:fact"},
+			check: func(t *testing.T, f *fakeAPI) {
+				if f.docs[0].deleted || !f.docs[1].deleted {
+					t.Errorf("deleted = [%v %v], want [false true]", f.docs[0].deleted, f.docs[1].deleted)
+				}
+			},
+		},
+		{
+			name: "id zero is a valid id",
+			seed: func(f *fakeAPI) { seedDoc(f, memoryIDPrefix+"a", "only memory") },
+			args: map[string]any{"id": 0},
+			check: func(t *testing.T, f *fakeAPI) {
+				if liveDocs(f) != 0 {
+					t.Errorf("live docs = %d, want 0", liveDocs(f))
+				}
+			},
+			contains: []string{"Forgot memory #0"},
+		},
+		{
+			name: "id takes precedence over query",
+			seed: func(f *fakeAPI) {
+				seedScored(f, memoryIDPrefix+"a", tabsText, scoreHigh)
+				seedDoc(f, memoryIDPrefix+"b", pgText)
+			},
+			args:     map[string]any{"id": 1, "query": tabsText},
+			contains: []string{"Forgot memory #1"},
+			check: func(t *testing.T, f *fakeAPI) {
+				if f.docs[0].deleted || !f.docs[1].deleted {
+					t.Errorf("deleted = [%v %v], want [false true]", f.docs[0].deleted, f.docs[1].deleted)
+				}
+			},
+		},
+		{
+			name: "unknown id is a refusal text, not an error",
+			seed: func(f *fakeAPI) { seedDoc(f, memoryIDPrefix+"a", "kept") },
+			args: map[string]any{"id": 99},
+			contains: []string{
+				"Nothing forgotten — no memory with document id 99",
+			},
+			check: func(t *testing.T, f *fakeAPI) {
+				if liveDocs(f) != 1 {
+					t.Errorf("live docs = %d, want 1", liveDocs(f))
+				}
+			},
+		},
+		{
+			name: "confident unambiguous query deletes the top match",
+			seed: func(f *fakeAPI) {
+				seedScored(f, memoryIDPrefix+"a", tabsText, scoreHigh)
+				seedScored(f, memoryIDPrefix+"b", pgText, scoreMid)
+			},
+			args:     map[string]any{"query": "tabs"},
+			contains: []string{"Forgot memory #0", tabsText},
+			check: func(t *testing.T, f *fakeAPI) {
+				if !f.docs[0].deleted || f.docs[1].deleted {
+					t.Errorf("deleted = [%v %v], want [true false]", f.docs[0].deleted, f.docs[1].deleted)
+				}
+			},
+		},
+		{
+			name: "top match below confidence is refused with candidates",
+			seed: func(f *fakeAPI) { seedScored(f, memoryIDPrefix+"a", tabsText, scoreMid) },
+			args: map[string]any{"query": "tabs"},
+			contains: []string{
+				"Refusing to forget — top match score 0.60 is below confidence threshold 0.85",
+				"Candidates (retry with id):", "#0",
+			},
+			check: func(t *testing.T, f *fakeAPI) {
+				if liveDocs(f) != 1 {
+					t.Errorf("live docs = %d, want 1", liveDocs(f))
+				}
+			},
+		},
+		{
+			name: "close runner-up makes the query ambiguous and deletes nothing",
+			seed: func(f *fakeAPI) {
+				seedScored(f, memoryIDPrefix+"a", tabsText, scoreHigh)
+				seedScored(f, memoryIDPrefix+"b", pgText, 0.93)
+			},
+			args:     map[string]any{"query": "tabs"},
+			contains: []string{"Refusing to forget — ambiguous", "#0", "#1"},
+			check: func(t *testing.T, f *fakeAPI) {
+				if liveDocs(f) != 2 {
+					t.Errorf("live docs = %d, want 2", liveDocs(f))
+				}
+			},
+		},
+		{
+			name:     "query with no match reports nothing forgotten",
+			args:     map[string]any{"query": "tabs"},
+			contains: []string{`Nothing forgotten — no memory matches for "tabs".`},
+		},
+		{
+			name:        "neither id nor query is a tool error",
+			args:        map[string]any{},
+			wantToolErr: true,
+			contains:    []string{"query or id is required"},
+		},
+		{
+			name:        "blank query without id is a tool error",
+			args:        map[string]any{"query": "   "},
+			wantToolErr: true,
+			contains:    []string{"query or id is required"},
+		},
+		{
+			name:        "backend search failure is a tool error",
+			fail:        func(a *failingAPI) { a.searchErr = errBackend },
+			args:        map[string]any{"query": "tabs"},
+			wantToolErr: true,
+			contains:    []string{"forget: search failed", errBackend.Error()},
+		},
+		{
+			name: "backend lookup failure by id is a tool error",
+			seed: func(f *fakeAPI) { seedDoc(f, memoryIDPrefix+"a", "kept") },
+			fail: func(a *failingAPI) { a.getDocErr = errBackend },
+			args: map[string]any{"id": 0},
+			check: func(t *testing.T, f *fakeAPI) {
+				if liveDocs(f) != 1 {
+					t.Errorf("live docs = %d, want 1", liveDocs(f))
+				}
+			},
+			wantToolErr: true,
+			contains:    []string{"forget: lookup failed", errBackend.Error()},
+		},
+	})
+}
+
+func TestMemoryRelated(t *testing.T) {
+	seedOneHop := func(f *fakeAPI) {
+		seedDoc(f, memoryIDPrefix+"src", "alpha beta")
+		seedScored(f, memoryIDPrefix+"near", "[kind:fact] beta gamma", 0.8)
+		seedScored(f, memoryIDPrefix+"far", "unrelated words", scoreLow)
+	}
+	seedWalk := func(f *fakeAPI) {
+		seedDoc(f, memoryIDPrefix+"src", "alpha beta")
+		seedScored(f, memoryIDPrefix+"n1", "first neighbour", 0.9)
+		seedScored(f, memoryIDPrefix+"n2", "second neighbour", 0.7)
+		seedScored(f, memoryIDPrefix+"n3", "third neighbour", 0.5)
+	}
+	runToolCases(t, toolRelated, []toolCase{
+		{
+			name: "one hop returns similar memories above the floor, without the source",
+			seed: seedOneHop,
+			args: map[string]any{"id": 0},
+			contains: []string{
+				"[Memory: 1 item(s) related to #0]",
+				"1. (#1) [score 0.800] beta gamma",
+			},
+			absent: []string{"unrelated", "alpha beta", "kind:fact", "via"},
+			check: func(t *testing.T, f *fakeAPI) {
+				if got := lastSearch(t, f); got.RelatedTo != memoryIDPrefix+"src" || got.Hops != 0 {
+					t.Errorf("search = related_to %q hops %d, want %q hops 0", got.RelatedTo, got.Hops, memoryIDPrefix+"src")
+				}
+			},
+		},
+		{
+			name: "two hops reports the memory each result was reached through",
+			seed: seedWalk,
+			args: map[string]any{"id": 0, "hops": 2},
+			contains: []string{
+				"[Memory: 2 item(s) related to #0]",
+				"(#2) [score 0.700] second neighbour — via #1 (2 paths)",
+				"(#3) [score 0.500] third neighbour — via #1 (2 paths)",
+			},
+			absent: []string{"first neighbour"},
+			check: func(t *testing.T, f *fakeAPI) {
+				first := f.searches[0]
+				if first.Hops != relatedWalkHops || !first.NovelOnly || first.Diversity != relatedDiversity {
+					t.Errorf("walk request = hops %d novel %v diversity %v", first.Hops, first.NovelOnly, first.Diversity)
+				}
+			},
+		},
+		{
+			name: "two hops retries without novel_only when every memory is a direct neighbour",
+			seed: func(f *fakeAPI) {
+				seedWalk(f)
+				f.novelEmpty = true
+			},
+			args:     map[string]any{"id": 0, "hops": 2},
+			contains: []string{"item(s) related to #0", "first neighbour"},
+			check: func(t *testing.T, f *fakeAPI) {
+				if len(f.searches) < 2 || !f.searches[0].NovelOnly || f.searches[1].NovelOnly {
+					t.Fatalf("searches novel_only = %v, want first true then false", novelFlags(f))
+				}
+			},
+		},
+		{
+			name: "source with no similar memory says nothing related",
+			seed: func(f *fakeAPI) {
+				seedDoc(f, memoryIDPrefix+"src", "alpha")
+				seedScored(f, memoryIDPrefix+"far", "unrelated words", scoreLow)
+			},
+			args:     map[string]any{"id": 0},
+			contains: []string{"[Memory] nothing related to #0."},
+		},
+		{
+			name:     "unknown id is a refusal text, not an error",
+			seed:     func(f *fakeAPI) { seedDoc(f, memoryIDPrefix+"src", "alpha") },
+			args:     map[string]any{"id": 42},
+			contains: []string{"Nothing related — no memory with document id 42."},
+		},
+		{
+			name: "k above the maximum is clamped",
+			seed: seedOneHop,
+			args: map[string]any{"id": 0, "k": 9999},
+			check: func(t *testing.T, f *fakeAPI) {
+				if got, want := lastSearch(t, f).K, relatedMaxK*fanoutFactor; got != want {
+					t.Errorf("backend K = %d, want %d", got, want)
+				}
+			},
+			contains: []string{"related to #0"},
+		},
+		{
+			name:        "missing id is rejected by schema validation as a tool error",
+			args:        map[string]any{"k": 2},
+			wantToolErr: true,
+			contains:    []string{"missing properties", "id"},
+		},
+		{
+			name: "backend lookup failure is a tool error",
+			seed: func(f *fakeAPI) { seedDoc(f, memoryIDPrefix+"src", "alpha") },
+			fail: func(a *failingAPI) { a.getDocErr = errBackend },
+			args: map[string]any{"id": 0},
+
+			wantToolErr: true,
+			contains:    []string{"related: lookup failed", errBackend.Error()},
+		},
+		{
+			name:        "backend search failure is a tool error",
+			seed:        seedOneHop,
+			fail:        func(a *failingAPI) { a.searchErr = errBackend },
+			args:        map[string]any{"id": 0},
+			wantToolErr: true,
+			contains:    []string{"related:", errBackend.Error()},
+		},
+	})
+}
+
+func novelFlags(f *fakeAPI) []bool {
+	out := make([]bool, len(f.searches))
+	for i, s := range f.searches {
+		out[i] = s.NovelOnly
+	}
+	return out
+}
+
+func TestMemoryListRecent(t *testing.T) {
+	seedN := func(n int) func(*fakeAPI) {
+		return func(f *fakeAPI) {
+			for i := range n {
+				seedDoc(f, fmt.Sprintf("%s%d", memoryIDPrefix, i), fmt.Sprintf("[kind:fact] memory number %d", i))
+			}
+		}
+	}
+	runToolCases(t, toolListRecent, []toolCase{
+		{
+			name: "newest first, limited by k, prefix stripped",
+			seed: seedN(4),
+			args: map[string]any{"k": 2},
+			contains: []string{
+				"[Memory: 2 recent item(s) out of 4 total documents]\n1. (#3) memory number 3\n2. (#2) memory number 2\n",
+			},
+			absent: []string{"kind:fact", "number 1"},
+		},
+		{
+			name: "forgotten documents are skipped",
+			seed: func(f *fakeAPI) {
+				seedN(4)(f)
+				f.docs[3].deleted = true
+			},
+			args: map[string]any{"k": 2},
+			contains: []string{
+				"[Memory: 2 recent item(s) out of 4 total documents]", "1. (#2)", "2. (#1)",
+			},
+			absent: []string{"number 3"},
+		},
+		{
+			name:     "missing k uses the default",
+			seed:     seedN(recentDefaultK + 5),
+			args:     map[string]any{},
+			contains: []string{fmt.Sprintf("[Memory: %d recent item(s)", recentDefaultK)},
+		},
+		{
+			name:     "k above the maximum is clamped",
+			seed:     seedN(recentMaxK + 10),
+			args:     map[string]any{"k": 100000},
+			contains: []string{fmt.Sprintf("[Memory: %d recent item(s) out of %d total", recentMaxK, recentMaxK+10)},
+		},
+		{
+			name:     "empty index says so",
+			args:     map[string]any{},
+			contains: []string{"No memories stored in this project yet."},
+		},
+		{
+			name: "all documents forgotten is distinct from an empty index",
+			seed: func(f *fakeAPI) {
+				seedN(2)(f)
+				f.docs[0].deleted, f.docs[1].deleted = true, true
+			},
+			args:     map[string]any{},
+			contains: []string{"No live memories found in the most recent document range."},
+		},
+		{
+			name:        "backend failure is a tool error",
+			fail:        func(a *failingAPI) { a.statsErr = errBackend },
+			args:        map[string]any{},
+			wantToolErr: true,
+			contains:    []string{"list_recent: live-stats failed", errBackend.Error()},
+		},
+	})
+}
+
+// A store through the tool is visible to recall and list_recent through the same server.
+func TestStoreThenReadBack(t *testing.T) {
+	h := newHarness(t, nil)
+	h.fake.scores["[kind:decision] Use ArgoCD for deploys"] = scoreHigh
+	if res, err := h.call(t, toolStore, map[string]any{"text": "Use ArgoCD for deploys", "kind": "decision"}); err != nil || res.IsError {
+		t.Fatalf("store: err=%v res=%+v", err, res)
+	}
+	recall, err := h.call(t, toolRecall, map[string]any{"query": "argocd"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := resultText(t, recall); !strings.Contains(got, "(#0) Use ArgoCD for deploys") {
+		t.Errorf("recall = %q, want the stored memory without prefix", got)
+	}
+	recent, err := h.call(t, toolListRecent, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := resultText(t, recent); !strings.Contains(got, "1. (#0) Use ArgoCD for deploys") {
+		t.Errorf("list_recent = %q, want the stored memory", got)
+	}
+}
