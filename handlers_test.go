@@ -86,6 +86,12 @@ type harness struct {
 func newServerSession(t *testing.T, api graphAPI, protocolVersion string) (*Memory, *mcp.ClientSession) {
 	t.Helper()
 	mem := NewMemory(api, testTenant, testIndex)
+	return mem, newSessionFor(t, mem, protocolVersion)
+}
+
+// newSessionFor serves mem over an in-memory transport and returns the client session.
+func newSessionFor(t *testing.T, mem *Memory, protocolVersion string) *mcp.ClientSession {
+	t.Helper()
 	server := newServer(mem, counterNonce())
 
 	ctx := context.Background()
@@ -102,7 +108,7 @@ func newServerSession(t *testing.T, api graphAPI, protocolVersion string) (*Memo
 		_ = cs.Close()
 		_ = ss.Close()
 	})
-	return mem, cs
+	return cs
 }
 
 // newHarness builds a server over a fresh fake, seeded before the first tool call.
@@ -1034,5 +1040,37 @@ func TestForgetSchemaSaysNotBoth(t *testing.T) {
 		if strings.Contains(string(schema), "takes precedence") {
 			t.Errorf("schema still says id takes precedence: %s", schema)
 		}
+	}
+}
+
+func TestOutputHeaderNamesTheSelectedIndex(t *testing.T) {
+	f := newFake()
+	f.tenants["t_"+testTenant] = true
+	f.indexes["i_proj"] = "t_" + testTenant
+	f.numDocs["i_proj"] = 1
+	seedDoc(f, memoryIDPrefix+"a", "tabs over spaces")
+	git := &flakyGit{inner: remoteGit("https://github.com/o/proj"), err: errors.New("exit status 128"), failures: 1}
+	mem := NewResolvingMemory(f, testTenant, func(ctx context.Context) (projectIndex, error) {
+		return resolveProjectIndex(ctx, git, "/work/proj")
+	})
+	cs := newSessionFor(t, mem, "")
+	call := func() *mcp.CallToolResult {
+		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: toolListRecent, Arguments: map[string]any{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+
+	if res := call(); !res.IsError {
+		t.Fatalf("first call must fail while git fails: %q", resultText(t, res))
+	}
+	res := call()
+	if res.IsError {
+		t.Fatalf("second call: %q", resultText(t, res))
+	}
+	text := resultText(t, res)
+	if !strings.Contains(text, "Memories of project proj.") || !strings.Contains(text, `project="proj"`) {
+		t.Fatalf("header does not name the legacy index: %q", text)
 	}
 }

@@ -51,11 +51,25 @@ func randomNonce() (string, error) {
 // formatter renders the output of the tools that print stored memory text.
 type formatter struct {
 	nonce   func() (string, error)
+	slug    func() string
 	project string
 }
 
 func newFormatter(project string, nonce func() (string, error)) *formatter {
 	return &formatter{project: project, nonce: nonce}
+}
+
+// newMemoryFormatter names the index that mem has selected at format time, not at start.
+func newMemoryFormatter(mem *Memory, nonce func() (string, error)) *formatter {
+	return &formatter{slug: mem.indexSlug, nonce: nonce}
+}
+
+// name returns the project name for the output header.
+func (f *formatter) name() string {
+	if f.slug != nil {
+		return f.slug()
+	}
+	return f.project
 }
 
 // block wraps entry lines in a delimited data block. The closing tag carries a nonce that
@@ -71,8 +85,9 @@ func (f *formatter) block(lines string) (string, error) {
 			continue
 		}
 		var b strings.Builder
-		fmt.Fprintf(&b, memoryDataHeaderFmt+"\n", f.project)
-		fmt.Fprintf(&b, "<%s-%s project=%q>\n", dataTag, n, f.project)
+		project := f.name()
+		fmt.Fprintf(&b, memoryDataHeaderFmt+"\n", project)
+		fmt.Fprintf(&b, "<%s-%s project=%q>\n", dataTag, n, project)
 		b.WriteString(lines)
 		b.WriteString(closing)
 		return b.String(), nil

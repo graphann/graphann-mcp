@@ -118,7 +118,7 @@ func newServer(mem *Memory, nonce func() (string, error)) *mcp.Server {
 		Version: version,
 	}, &mcp.ServerOptions{Instructions: serverInstructions})
 
-	f := newFormatter(mem.IndexSlug, nonce)
+	f := newMemoryFormatter(mem, nonce)
 	registerStore(server, mem, f)
 	registerSearch(server, mem, f)
 	registerRecall(server, mem, f)
