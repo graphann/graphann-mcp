@@ -59,6 +59,10 @@ type execGit struct{}
 // Output runs git with the caller's fixed arguments. Errors name only the git
 // subcommand: arguments and output can hold a remote URL with credentials.
 func (execGit) Output(ctx context.Context, dir string, args ...string) (string, error) {
+	// git cannot start in a directory that does not exist, so it is not a repository.
+	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+		return "", fmt.Errorf("git %s: %w", args[0], errNotRepo)
+	}
 	cmd := exec.CommandContext(ctx, gitBinary, args...) // #nosec G204 -- binary and arguments are package constants; no user text reaches git
 	cmd.Dir = dir
 	// The C locale makes the "not a git repository" text match on any system.

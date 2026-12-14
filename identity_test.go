@@ -728,3 +728,14 @@ func TestEnsureNoHintWhenOldIndexIsChosen(t *testing.T) {
 		t.Fatalf("hint for the chosen index: %q", buf.String())
 	}
 }
+
+func TestResolveProjectIndexMissingDirectoryIsDirectoryMode(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "Gone Project")
+	p, err := resolveProjectIndex(context.Background(), execGit{}, dir)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if p.Slug != "gone-project" || p.Resolution != resDirectory {
+		t.Errorf("got slug %q resolution %q, want gone-project and %q", p.Slug, p.Resolution, resDirectory)
+	}
+}
