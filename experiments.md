@@ -458,3 +458,45 @@ It costs about 80 to 90 ms more than a warm dense search, and 92 ms at the media
 The live check guards junk 0.80 and 0 lost answers, which is the level reached (junk 0.75 on dev, 0.786 on `holdout2`).
 Unanswered queries still get a result, for 9 of 12 dev queries and 11 of 14 `holdout2` queries.
 Scores cannot solve this on these sets, because the answered queries with the lowest scores sit at or below the scores of most unanswered ones, and a rule on the query did not help (round 2).
+
+## Metadata storage (GRAPH-403, 2026-12-14)
+
+Ticket: GRAPH-403. The ticket adds a write format that stores the text clean and puts kind, tags, source and creation time in metadata.
+The format is behind `-store-metadata` and is off by default. This section measures it. It tunes nothing. GRAPH-423 uses these numbers.
+
+### Command
+
+```
+GRAPHANN_EVALSET=1 GRAPHANN_EVALSET_PART=dev GRAPHANN_EVALSET_STORE=prefix|metadata GRAPHANN_URL=http://127.0.0.1:38899 go test -run 'TestEvalSet$' -count=1 -v .
+```
+
+`prefix` is the default. Each run created one throwaway tenant, wrote only into it, and deleted it. The test confirmed that each tenant was gone.
+The first tenant was `t_eval-1797250199953684000` (`prefix`). The second was `t_eval-1797250213711545000` (`metadata`).
+The run went through the loopback forwarder. Client: `graphann-client-go` v0.13.0. Each format ran once on the `dev` part, so the noise floor is not measured.
+The `metadata` run kept its metadata on the server. The first store of the process read its record back by external id, and no fallback to the prefix happened.
+The live check of the test (junk at most 0.80, no lost answer) applies to `prefix` only. The `metadata` run prints the numbers.
+
+### Result
+
+The recall configuration is the one the tools use: dense floor 0.75, rerank floor -8.94.
+The two top-score rows come from the configuration `dense, no floor`. The unanswered group holds 12 dev queries, and the answered group holds 18.
+
+| measure | prefix | metadata |
+|---------|--------|----------|
+| junk of recall | 0.750 | 0.750 |
+| lost answers of recall | 0 | 1 |
+| MRR@5 of recall | 0.8009 | 0.7824 |
+| highest top score of an unanswered query | 0.8433 | 0.8407 |
+| lowest top score of an answered query | 0.8040 | 0.8023 |
+| answered minimum minus unanswered maximum | -0.0393 | -0.0384 |
+| same, rerank score | -5.7598 | -5.7544 |
+| exact duplicate of a stored memory: minimum, mean, maximum (60 memories) | 0.9209, 0.9732, 0.9915 | 0.9222, 0.9781, 0.9945 |
+
+The lost answer of the `metadata` run is `q03`. In the `prefix` run, its answer `pay-migrate` had dense score 0.7937 and rerank score -8.9321, which is 0.008 above the rerank floor.
+In the `metadata` run, recall returned no result for `q03`. Query `q55` is missed in both runs.
+
+### Reading
+
+Clean text does not change the gap between the two groups: the lowest answered top score stays below the highest unanswered one, by 0.0393 with the prefix and by 0.0384 without it.
+The difference of 0.0009 is far inside the noise that one run per format can show, so the data does not support a different floor for clean text.
+The mean score of an exact duplicate rises by 0.005, so the dedup threshold of 0.75 keeps its margin.

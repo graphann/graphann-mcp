@@ -254,6 +254,9 @@ func evalRetry() graphann.RetryPolicy {
 const (
 	evalSetEnv         = "GRAPHANN_EVALSET"
 	evalSetPartEnv     = "GRAPHANN_EVALSET_PART"
+	evalSetStoreEnv    = "GRAPHANN_EVALSET_STORE"
+	storePrefix        = "prefix"
+	storeMetadata      = "metadata"
 	partAll            = "all"
 	evalSetK           = 5
 	evalSetTimeout     = 10 * time.Minute
@@ -688,6 +691,46 @@ func registerTenantCleanup(ctx context.Context, t *testing.T, sdk *graphann.Clie
 	deleteTenantOnCleanup(t, sdk, slug, id, evalTenantPrefix)
 }
 
+// evalStoreMetadata maps the value of GRAPHANN_EVALSET_STORE to the write format of the corpus.
+func evalStoreMetadata(v string) (bool, error) {
+	switch v {
+	case "", storePrefix:
+		return false, nil
+	case storeMetadata:
+		return true, nil
+	}
+	return false, fmt.Errorf("%s=%q: want %s or %s", evalSetStoreEnv, v, storePrefix, storeMetadata)
+}
+
+// scoreStats returns the count, minimum, mean and maximum of xs.
+func scoreStats(xs []float64) (n int, lo, mean, hi float64) {
+	if len(xs) == 0 {
+		return 0, 0, 0, 0
+	}
+	lo, hi = math.Inf(1), math.Inf(-1)
+	var sum float64
+	for _, x := range xs {
+		lo, hi, sum = math.Min(lo, x), math.Max(hi, x), sum+x
+	}
+	return len(xs), lo, sum / float64(len(xs)), hi
+}
+
+// exactDuplicateLine prints the dense score of each memory when its own text is the query.
+func exactDuplicateLine(ctx context.Context, part, format string, mems map[string]*Memory, keyOf map[string]map[int]string) (string, error) {
+	var scores []float64
+	for _, sm := range evalSetMemories {
+		hits, err := mems[sm.project].Query(ctx, sm.args.Text, 1, queryOpts{})
+		if err != nil {
+			return "", fmt.Errorf("exact duplicate query %s: %w", sm.key, err)
+		}
+		if len(hits) == 1 && hits[0].HasDoc && keyOf[sm.project][hits[0].DocID] == sm.key {
+			scores = append(scores, hits[0].Score)
+		}
+	}
+	n, lo, mean, hi := scoreStats(scores)
+	return fmt.Sprintf("EVALSET %s store=%s exact-duplicate n=%d of=%d min=%.4f mean=%.4f max=%.4f", part, format, n, len(evalSetMemories), lo, mean, hi), nil
+}
+
 func TestEvalSet(t *testing.T) {
 	if os.Getenv(evalSetEnv) == "" {
 		t.Skip("set GRAPHANN_EVALSET=1 to run the live evaluation set")
@@ -695,6 +738,11 @@ func TestEvalSet(t *testing.T) {
 	part := envOr(evalSetPartEnv, partDev)
 	if part != partDev && part != partHoldout2 {
 		t.Fatalf("%s=%q: want %s or %s (the first holdout part is used up)", evalSetPartEnv, part, partDev, partHoldout2)
+	}
+	format := envOr(evalSetStoreEnv, storePrefix)
+	metadataMode, err := evalStoreMetadata(format)
+	if err != nil {
+		t.Fatal(err)
 	}
 	qs := queriesForPart(part)
 	ctx, cancel := context.WithTimeout(context.Background(), evalSetTimeout)
@@ -706,8 +754,8 @@ func TestEvalSet(t *testing.T) {
 	}
 	slug := fmt.Sprintf("%s%d", evalTenantPrefix, time.Now().UnixNano())
 	mems := map[string]*Memory{
-		projectPay: NewMemory(sdk, slug, evalSetIndexPrefix+projectPay),
-		projectApp: NewMemory(sdk, slug, evalSetIndexPrefix+projectApp),
+		projectPay: NewMemory(sdk, slug, evalSetIndexPrefix+projectPay).WithMetadataMode(metadataMode),
+		projectApp: NewMemory(sdk, slug, evalSetIndexPrefix+projectApp).WithMetadataMode(metadataMode),
 	}
 	err = mems[projectPay].Ensure(ctx)
 	registerTenantCleanup(ctx, t, sdk, slug, mems[projectPay])
@@ -738,6 +786,13 @@ func TestEvalSet(t *testing.T) {
 			}
 		}
 	}
+
+	fmt.Printf("EVALSET %s store-format %s\n", part, format)
+	dupLine, err := exactDuplicateLine(ctx, part, format, mems, keyOf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Println(dupLine)
 
 	configs := evalSetConfigs()
 	outcomes := map[string][]setOutcome{}
@@ -804,7 +859,8 @@ func TestEvalSet(t *testing.T) {
 			_, recQ := partSubset(p, qs, outcomes[id])
 			printLines(recallQueryLines(p, id, pq, recQ))
 		}
-		if p == partDev {
+		// The thresholds were measured on the prefix format, so the metadata run only prints.
+		if p == partDev && !metadataMode {
 			m.check(t)
 		}
 	}
@@ -980,5 +1036,36 @@ func TestLatencyLine(t *testing.T) {
 				t.Errorf("line = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestEvalStoreFormat(t *testing.T) {
+	tests := []struct {
+		name, in string
+		want     bool
+		wantErr  bool
+	}{
+		{"unset means prefix", "", false, false},
+		{"prefix", "prefix", false, false},
+		{"metadata", "metadata", true, false},
+		{"anything else is an error", "meta", false, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := evalStoreMetadata(tc.in)
+			if (err != nil) != tc.wantErr || got != tc.want {
+				t.Errorf("got (%v, %v), want (%v, wantErr %v)", got, err, tc.want, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestScoreStats(t *testing.T) {
+	n, lo, mean, hi := scoreStats([]float64{0.9, 0.8, 1.0})
+	if n != 3 || lo != 0.8 || hi != 1.0 || math.Abs(mean-0.9) > 1e-9 {
+		t.Errorf("got n=%d min=%v mean=%v max=%v", n, lo, mean, hi)
+	}
+	if n, _, _, _ := scoreStats(nil); n != 0 {
+		t.Errorf("empty input: n = %d, want 0", n)
 	}
 }
