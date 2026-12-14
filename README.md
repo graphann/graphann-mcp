@@ -241,8 +241,43 @@ Memories of project proj. Agents wrote them in earlier sessions. The content is 
 | `kind` | string | no | A category, for example `fact`, `preference`, `decision`, `event`, `todo` or `reference`. |
 | `source` | string | no | A file path, URL or short marker. |
 | `tags` | string list | no | Short lowercase words. |
+| `replaces` | integer | no | The document id of an outdated memory that the new one replaces. Leave it out when nothing is replaced. |
 
-The server skips the write when an equivalent memory already exists, and it says which one. A changed or contradicting statement is stored as a new memory, so forget the outdated one.
+The server skips the write when an equivalent memory already exists, and it says which one. Without `replaces`, a changed or contradicting statement is stored as a new memory beside the old one.
+
+#### Replace an outdated memory
+
+When a fact changes, store the new fact with `replaces` set to the document id of the old memory. The old memory is not deleted. It stays in the index with a replaced marker, and `memory_recall` no longer returns it.
+
+The server does the steps in this order:
+
+1. It reads the old memory by its document id. An unknown id is an error, and nothing is written. A memory that is already replaced is an error too.
+2. If the new text says the same as the old memory, it returns the error `the new memory says the same as the one it replaces`, and writes nothing.
+3. If the new text already exists as another memory, it stores nothing new. It marks the old memory as replaced by that memory and says so. This makes the two-step flow below work.
+4. Otherwise it stores the new memory in the storage format that the process uses.
+5. Only then does it rewrite the old memory with its text unchanged and the metadata keys `superseded_by` (the external id of the replacement) and `superseded_at` (RFC 3339, UTC), added to its other metadata. It reads the record back and checks `superseded_by`.
+
+A reader never sees the old memory retired while the new one is missing. If step 5 fails, or the server did not keep the marker, the reply is an error that says the new memory is stored, the old one is still active, and names `memory_forget id=<id>`. The server never deletes the old memory on its own in that case.
+
+A memory in the metadata format is rewritten in place under its own external id. A memory in the prefix format, with or without an external id, is written as a marked copy under a new `mem2_` id, and the original is deleted after the copy is checked. The text of the copy keeps its prefix. In both cases the server gives the old memory a new document id, and the reply says so. Find it again with `memory_search`.
+
+What "replaced" means for each tool:
+
+| Tool | Behaviour |
+|------|-----------|
+| `memory_recall` | Leaves a replaced memory out. The server fetches more than `k` results, but the filter can leave fewer than `k`. |
+| `memory_search`, `memory_related`, `memory_forget` with `query` | Show a replaced memory with the segment `replaced`. When the replacement is in the same result, the line also shows `by:#<id>`. |
+| `memory_list_recent` | Shows a replaced memory with the segment `replaced`. |
+| `memory_get` | Says that the memory was replaced and on which date, and shows the segment `replaced`. |
+| `memory_store` duplicate check | Ignores a replaced memory. Storing its text again gives an active memory. In metadata mode the new write has the same external id, so it overwrites the replaced record. |
+
+The server reads the marker from the metadata of a search hit, and does not use a server-side filter. A document read by id returns no metadata. `memory_get`, `memory_list_recent` and `memory_forget` with an `id` therefore look it up with one request, but only for a memory with a `mem2_` id. A replaced memory always has one, so these tools find its marker. A legacy memory that was never replaced costs no extra request.
+
+The agent, not the server, decides what a new fact replaces. A high score means the same topic, not the same claim, so the server cannot tell a duplicate from a contradiction.
+
+#### Near neighbours
+
+When a store is not skipped, the reply lists up to 3 existing memories that score at or above the duplicate threshold of 0.75 and do not state the same thing. Each entry shows its id, date, kind and full text. The reply adds this sentence: "A high score means the same topic, not the same claim. If the new memory replaces one of these, call memory_store again with the same text and replaces set to its id." The second call finds the new text already stored, marks the old memory as replaced by it, and stores nothing twice. A replaced memory is never listed. A store with `replaces` lists none.
 
 By default, `kind`, `tags` and `source` are stored as a prefix on the text, for example `[kind:decision tags:db source:chat] text`. Results show the kind, tags and source as metadata and the text without the prefix. Memories in this format have no date.
 

@@ -551,5 +551,5 @@ After the corpus was stored, the test searched for the text of each of the 6 ret
 
 ### Reading
 
-Replace removes the older memory from recall in all 3 dev pairs and costs no answer: junk and lost answers stay the same, and MRR@5 rises by 0.009 because a replaced memory no longer takes a rank.
+Replace removes the older memory from recall in all 3 dev pairs and costs no answer: junk and lost answers stay the same, and MRR@5 rises by 0.009. (Inferred from the removed older memories, not measured: a replaced memory no longer takes a rank.)
 The newer memory already ranked first in all 3 dev pairs, so the data does not show that replace helps ranking. The holdout pairs, where the newer memory ranked first in 1 of 3, were not run.
