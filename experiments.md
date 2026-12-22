@@ -1,5 +1,7 @@
 # Retrieval experiments
 
+This is a dated journal. Each section records the code, constants and server of its date, and later sections can replace earlier ones. `ops.go` holds the current constants.
+
 Harness: `GRAPHANN_EVAL=1 go test -run TestEvalRetrieval -v .` — live GraphANN, throwaway
 tenant/index, 24-memory corpus, 32 queries (`eval_test.go`).
 Gate metric: MRR@5 (higher is better), accept a mutation only if it does not lower MRR@5

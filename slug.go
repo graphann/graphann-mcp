@@ -170,8 +170,8 @@ func resolveIndex() string {
 }
 
 // encodeMemoryText wraps the user-supplied text with a compact tag prefix, the format of
-// memories written without metadata mode. The server keeps user metadata on this instance, but
-// the prefix keeps kind/tags/source in the embedded text and stays readable by older releases.
+// memories written without metadata mode, for a server that drops user metadata. It keeps
+// kind/tags/source in the embedded text, where older releases read them.
 // The format is machine-reversible:
 //
 //	[kind:preference tags:go,infra source:chat] <text>
@@ -242,9 +242,8 @@ func encodeMemoryMeta(kind string, tags []string, source string, created time.Ti
 // user text that starts with its own bracket ("[WIP] ...") is left intact.
 var tagPrefixRe = regexp.MustCompile(`^\[(?:kind:[^\s\]]+|tags:[^\s\]]+|source:[^\]]*)(?: (?:kind:[^\s\]]+|tags:[^\s\]]+|source:[^\]]*))*\] `)
 
-// stripTagPrefix removes the encoded tag prefix from stored text for
-// human-friendly display. The full text including prefix is still retained
-// elsewhere for debug purposes.
+// stripTagPrefix removes the encoded tag prefix from stored text, for display
+// and for the duplicate check.
 func stripTagPrefix(s string) string {
 	return tagPrefixRe.ReplaceAllString(s, "")
 }

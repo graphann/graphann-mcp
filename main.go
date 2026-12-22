@@ -1,15 +1,13 @@
 // Command graphann-mcp is a Model Context Protocol stdio server that exposes
 // a small set of long-term memory tools backed by a remote GraphANN instance.
 //
-// Intended shape:
-//
 //	Claude Code  <--stdio JSON-RPC-->  graphann-mcp  <--HTTP-->  GraphANN
 //
 // At launch the binary resolves a tenant (from $GRAPHANN_TENANT or
 // $USER-claude) and a per-project index (from $GRAPHANN_INDEX, otherwise
 // a name derived from the git repository of $CLAUDE_PROJECT_DIR or $PWD).
-// Tenant and index are auto-created on first use if missing. No other
-// external state is kept.
+// Tenant and index are auto-created on first use if missing. The only local
+// state is the time stamp of the update check.
 package main
 
 import (
@@ -128,8 +126,8 @@ func (c recallConfig) validate() error {
 }
 
 const (
-	// bootstrapTimeout bounds the bootstrap that runs beside the server at start. The client retry
-	// budget is about 16 seconds, so a bootstrap that is not done in this time has failed.
+	// bootstrapTimeout bounds the bootstrap that runs beside the server at start. The retry waits of
+	// one request add up to less than 14 seconds, so this leaves room for them.
 	bootstrapTimeout = 30 * time.Second
 	// shutdownWait is how long serve waits for the bootstrap goroutine after the server ended. The
 	// bootstrap context is cancelled first, so the wait is short.
@@ -428,7 +426,7 @@ func main() {
 	// Extend the SDK's default retry budget so the post-create
 	// "index_not_ready" window (live server typically settles within ~10s)
 	// is absorbed transparently by Search/AddDocuments rather than surfaced
-	// to the model. 8 attempts × exponential 100ms→5s ≈ ~16s headroom.
+	// to the model. 8 attempts wait about 11s in total, plus up to 20% jitter.
 	retry := graphann.DefaultRetryPolicy()
 	retry.MaxAttempts = 8
 	retry.MaxBackoff = 5 * time.Second

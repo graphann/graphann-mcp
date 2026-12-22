@@ -21,11 +21,9 @@ import (
 
 const (
 	// dedupThreshold is the minimum dense score for a stored memory to count
-	// as a duplicate candidate. It is low because the stored kind/tags
-	// prefix dilutes the score of short exact duplicates (~0.85). The score
-	// alone is not enough: a negated or swapped statement ("prefers spaces
-	// over tabs") scores ~0.95 against its opposite, so candidates must also
-	// pass the lexical check.
+	// as a duplicate candidate. The score only pre-filters: a negated or
+	// swapped statement ("prefers spaces over tabs") scores ~0.95 against its
+	// opposite, so candidates must also pass the lexical check.
 	dedupThreshold = 0.75
 	// dedupSimilarity is the minimum word-bigram Jaccard overlap for a
 	// candidate to be a real duplicate.
@@ -36,8 +34,8 @@ const (
 	maxNeighbours = 3
 	// maxForgetCandidates caps the memories a forget query lists.
 	maxForgetCandidates = 5
-	// defaultMinScore is the dense floor of forget candidates and related memories. On the
-	// live index, relevant top hits score >= 0.37 and unrelated queries <= 0.32.
+	// defaultMinScore is the dense floor of forget candidates and related memories. It is loose:
+	// an unrelated memory can score above it (experiments.md, "Live feature probe").
 	defaultMinScore = 0.35
 	// recallMinScore is the dense floor of memory_recall. It holds for one embedding model:
 	// testdata/recall_floor.json records the measurement, and TestEvalRecallCanary detects a change.
@@ -55,7 +53,7 @@ const (
 	memoryIDPrefix = "mem_"
 	memoryIDBytes  = 16
 	// metadataIDPrefix marks the external id of a metadata-mode memory. Only these ids cost a
-	// metadata lookup, so a record with a mem_ id or none reads as cheaply as before.
+	// metadata lookup, so a record with a mem_ id or none costs no extra request.
 	metadataIDPrefix = "mem2_"
 	// stableIDHexLen is the length of the hash in the external id of a metadata-mode memory.
 	stableIDHexLen = 32
@@ -77,8 +75,8 @@ type queryOpts struct {
 	MinScore float64
 	Hybrid   bool
 	Collapse bool
-	// SkipReplaced leaves out records that carry the replaced marker. The server returns k results
-	// or a few times k with Collapse, so the filter can leave fewer than k.
+	// SkipReplaced leaves out records that carry the replaced marker. The filter runs on the
+	// client, so it can leave fewer than k results.
 	SkipReplaced bool
 }
 

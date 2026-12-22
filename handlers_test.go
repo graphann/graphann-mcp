@@ -31,11 +31,11 @@ const (
 	// testIndexID is the index id the fake assigns to testIndex.
 	testIndexID = "i_proj"
 
-	// scoreHigh clears the dedup threshold; scoreMid clears the recall floor only.
+	// scoreHigh clears the dedup threshold; scoreMid clears the forget floor but not the recall floor.
 	scoreHigh = 0.95
 	scoreMid  = 0.6
 	scoreLow  = 0.2
-	// scoreRecallPass clears the recall floor; scoreBelowRecall clears the search and forget floor only.
+	// scoreRecallPass clears the recall floor; scoreBelowRecall clears the forget floor only.
 	scoreRecallPass  = 0.8
 	scoreBelowRecall = 0.5
 
@@ -1093,6 +1093,32 @@ func TestForgetSchemaSaysNotBoth(t *testing.T) {
 	}
 }
 
+func TestStoreSchemaStatesTheRecallCut(t *testing.T) {
+	h := newHarness(t, nil)
+	res, err := h.cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	want := fmt.Sprintf("cut at %d characters", recallSnippetLen)
+	found := false
+	for _, tool := range res.Tools {
+		if tool.Name != toolStore {
+			continue
+		}
+		found = true
+		schema, err := json.Marshal(tool.InputSchema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(schema), want) || strings.Contains(string(schema), "verbatim") {
+			t.Errorf("schema must say %q and not promise verbatim recall: %s", want, schema)
+		}
+	}
+	if !found {
+		t.Fatalf("tool %s is not listed", toolStore)
+	}
+}
+
 func TestOutputHeaderNamesTheSelectedIndex(t *testing.T) {
 	f := newFake()
 	f.tenants["t_"+testTenant] = true
@@ -1351,7 +1377,7 @@ func TestReadsCostNothingExtraForLegacyRecords(t *testing.T) {
 		name string
 		tool string
 	}{
-		// Release v0.8.21 made one stats request and one document read per record.
+		// A list costs one stats request and one document read per record; only mem2_ adds a lookup.
 		{seedN(memoryIDPrefix, false), map[string]any{"k": 5}, map[string]int{"GetLiveStats": 1, "GetDocument": 5, "LookupEntry": 0}, "list_recent over 5 legacy mem_ records", toolListRecent},
 		{seedN("", false), map[string]any{"k": 5}, map[string]int{"GetLiveStats": 1, "GetDocument": 5, "LookupEntry": 0}, "list_recent over 5 records without external id", toolListRecent},
 		{seedN(metadataIDPrefix, true), map[string]any{"k": 3}, map[string]int{"GetLiveStats": 1, "GetDocument": 3, "LookupEntry": 3}, "list_recent over 3 mem2_ records", toolListRecent},

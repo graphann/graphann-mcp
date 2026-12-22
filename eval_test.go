@@ -265,8 +265,7 @@ const (
 	evalSetIndexPrefix = "evalset-"
 	// idCheckLen is how many leading characters of a memory the id mapping check compares.
 	idCheckLen = 40
-	// The dense floors are the candidates of the next ticket. The rerank scale is roughly
-	// -10 to 10, so it gets its own grid.
+	// The rerank scale is roughly -10 to 10, so it gets its own grid.
 	denseFloorLow, denseFloorHigh, denseFloorStep    = 0.30, 0.95, 0.05
 	rerankFloorLow, rerankFloorHigh, rerankFloorStep = -6.0, 6.0, 1.0
 )
