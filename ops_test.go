@@ -441,8 +441,8 @@ func recallResult(id string, score float32) graphann.SearchResult {
 
 func TestRecallDefaults(t *testing.T) {
 	c := defaultRecallConfig()
-	if c.MinScore != 0.77 {
-		t.Errorf("recall dense floor = %v, want 0.77", c.MinScore)
+	if c.MinScore != 0.61 {
+		t.Errorf("recall dense floor = %v, want 0.61", c.MinScore)
 	}
 	if o := c.opts(); o.MinScore != c.MinScore || !o.Collapse || !o.SkipReplaced {
 		t.Errorf("opts = %+v, want the dense floor, collapse and the replaced filter", o)

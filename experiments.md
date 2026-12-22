@@ -722,3 +722,55 @@ Four runs, one throwaway tenant each, each deleted and confirmed gone. The serve
 Search ranks the two formats the same. Recall loses as many answers or one less with clean text. One superseded pair of three ranks the older memory first with clean text, when the store does not use `replaces`.
 
 The recall floor of 0.77 is not valid on this server, for either format. On 2026-12-14 the lowest answered dev top score was about 0.80 and recall lost no answer. In these runs it is 0.65, and recall loses 12 of 18 dev answers. (Inferred from the new dimension, not proven: the server now uses a different embedding model.) The floor needs a new measurement. This change does not move it.
+
+## Recall floor after the model change (GRAPH-576, 2026-12-22)
+
+The floor of 0.77 lost 12 of 18 dev answers and 17 or 18 of 19 `holdout2` answers. The new floor is **0.61**.
+
+### Cause
+
+The same (query, memory) pairs score lower than on 2026-12-14. In the prefix format, `q03`/`pay-migrate` scored 0.7937 then and 0.694 now. `q56`/`app-build-sign` scored 0.7907 then and 0.640 now. The largest change between two runs was 0.0004 then, so the move is not noise. The embedding changed.
+The dimension does not show this: the server reported 768 on 2026-12-14 and reports 768 now. The server metric `graphann_embedder_info` names backend `openai` and model `smartrouter/embeddings`. That name is a gateway alias, so the model behind it can change while the name and the dimension stay the same. Which model was behind it on each date is not known.
+
+### Provenance
+
+Commit `bea0b78`. Server `v4.172.4` (`648074a1`). Corpus: evaluation set v2 (60 memories, dev 18 answered and 12 unanswered queries, `holdout2` 19 and 14) and the 32-query set. Client `graphann-client-go` v0.17.0. Every run used a throwaway `eval-` tenant and deleted it.
+
+### Scores on dev (metadata format, run 1)
+
+| group | n | min | p25 | median | p75 | max |
+|-------|---|-----|-----|--------|-----|-----|
+| relevant pairs | 26 | 0.643 | 0.684 | 0.716 | 0.771 | 0.824 |
+| irrelevant pairs | 574 | 0.449 | 0.563 | 0.593 | 0.620 | 0.820 |
+| top score of an unanswered query | 12 | 0.550 | 0.614 | 0.643 | 0.680 | 0.820 |
+
+Noise: two runs of each format on dev. The largest change of a pair was 0.0033, and about 9 of 10 pairs changed.
+
+### Rule and choice (dev and the 32-query set)
+
+The rule is the margin rule of GRAPH-425: floor = (lowest correct score) - 3 x (largest change), rounded down to two decimals.
+The lowest correct score is 0.622, query `tz` of the 32-query set. It passes a floor of 0.622 and fails 0.623. On dev the lowest is 0.640. The floor is 0.612, rounded down to 0.61.
+
+A relative rule (floor 0.55 to 0.60, and at most 0.05 to 0.15 below the top score) dropped one or more expected memories in every variant that was tried, and did not reduce junk below the absolute floor. It was rejected.
+
+### Result at 0.61
+
+`holdout2` ran after the floor was fixed, once per format. `lost` is an answered query for which recall returns no expected memory. Junk is an unanswered query that returns a result.
+
+| set | format | lost | expected memories returned | junk | irrelevant pairs above the floor | MRR@5 |
+|-----|--------|------|----------------------------|------|----------------------------------|-------|
+| dev | metadata | 0 of 18 | 26 of 26 | 10 of 12 | 179 of 574 | 0.852 |
+| dev | prefix | 0 of 18 | 26 of 26 | 9 of 12 | 184 of 574 | 0.852 |
+| `holdout2` | metadata | 0 of 19 | 25 of 25 | 10 of 14 | 174 of 635 | 0.974 |
+| `holdout2` | prefix | 0 of 19 | 25 of 25 | 10 of 14 | 198 of 635 | 0.974 |
+
+At 0.77 the same runs lose 12 (dev) and 17 to 18 (`holdout2`) answers, with 1 and 0 junk queries. The 32-query set gives MRR@5 0.96 at 0.61, the same as with no floor, and junk 0.
+
+The false-positive rate is high. No score floor separates the groups: an unanswered dev query reaches 0.820, above most correct memories. A floor of 0.65 would cut dev junk to 5 or 6 of 12, but it loses `tz` and `vue` of the 32-query set.
+
+The floor of forget candidates and related memories (0.35) is below every score of these runs, so it now removes nothing. This change does not move it.
+
+### Guard against the next model change
+
+`testdata/recall_floor.json` holds the provenance and five canary pairs with their scores. `TestRecallFloorMatchesItsRecord` runs offline and fails when the constant and the record disagree. `TestEvalRecallCanary` needs `GRAPHANN_EVAL=1` and a live server. It fails when a canary score moves by more than three times the noise. CI has no live server, so CI does not run the canary.
+`TestEvalSet` now uses the metadata format by default and applies its dev check to both formats. Before, the check skipped the default format of the tools.
