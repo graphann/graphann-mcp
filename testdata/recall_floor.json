@@ -1,0 +1,37 @@
+{
+  "measured": "2026-12-22",
+  "commit": "bea0b78",
+  "server": "v4.172.4 (648074a1)",
+  "embedder": "openai backend, model smartrouter/embeddings (gateway alias), 768 dimensions",
+  "corpus": "eval set v2: 60 memories, dev 18 answered and 12 unanswered queries, plus the 32-query set",
+  "floor": 0.61,
+  "lowest_correct_score": 0.622,
+  "largest_score_change_between_runs": 0.0033,
+  "canaries": [
+    {
+      "text": "As of 2026-09-18, the Ledgerline API rate limit is 300 requests per minute for each API key. This replaces the earlier limit of 100.",
+      "query": "how many requests per minute may one API key send",
+      "score": 0.8017
+    },
+    {
+      "text": "As of 2026-10-05, Ledgerline builds with Go 1.24. The CI image and the Dockerfile were updated, so Go 1.22 is retired.",
+      "query": "which Go version builds the service",
+      "score": 0.7349
+    },
+    {
+      "text": "Decision dated 2026-11-03: card audit logs are kept for 400 days, because the auditor asked for more than a year. This overrides the 90-day decision.",
+      "query": "how long are card audit logs kept",
+      "score": 0.8611
+    },
+    {
+      "text": "The team lead says that refunds above 500 euros must be approved by two people.",
+      "query": "who has to approve a large refund",
+      "score": 0.8117
+    },
+    {
+      "text": "Release train for Pocketgarden. Every second Monday the release branch is cut from main and the version number is bumped. QA tests the branch for two days with the checklist in the wiki, which covers sign-in, adding a plant, the offline flow and watering reminders on both platforms. Bugs found are fixed on the release branch and cherry-picked back to main. A build goes to the public store only after it has soaked with testers for 48 hours and the crash-free session rate stayed above 99.5 percent. The product owner presses the final release button, never a developer. Beta builds reach testers on Thursday mornings through TestFlight and the Google Play internal track.",
+      "query": "when does a beta build reach testers",
+      "score": 0.8234
+    }
+  ]
+}

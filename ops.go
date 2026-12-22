@@ -39,9 +39,9 @@ const (
 	// defaultMinScore is the dense floor of forget candidates and related memories. On the
 	// live index, relevant top hits score >= 0.37 and unrelated queries <= 0.32.
 	defaultMinScore = 0.35
-	// recallMinScore is the dense floor of memory_recall. The margin rule gives 0.78, and the 32-query
-	// set needs 0.77 to keep MRR@5 at 0.980; measured on 2026-12-14. See experiments.md.
-	recallMinScore = 0.77
+	// recallMinScore is the dense floor of memory_recall. It holds for one embedding model:
+	// testdata/recall_floor.json records the measurement, and TestEvalRecallCanary detects a change.
+	recallMinScore = 0.61
 	// oversample multiplies k when fetching so per-document collapsing still
 	// fills k results.
 	oversample = 4

@@ -177,7 +177,7 @@ func TestEvalRetrieval(t *testing.T) {
 	for _, floor := range []float64{0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.9} {
 		configs = append(configs, evalConfig{fmt.Sprintf("collapse floor=%.2f", floor), queryOpts{Collapse: true, MinScore: floor}})
 	}
-	for _, floor := range []float64{0.70, 0.72, 0.74, 0.76, 0.77, 0.78, 0.79, 0.80, 0.82} {
+	for _, floor := range []float64{0.55, 0.58, 0.60, 0.61, 0.62, 0.63, 0.65, 0.70, 0.77} {
 		configs = append(configs, evalConfig{fmt.Sprintf("recall floor=%.2f", floor), queryOpts{Collapse: true, MinScore: floor, SkipReplaced: true}})
 	}
 	for _, c := range configs {
@@ -926,7 +926,7 @@ func TestEvalSet(t *testing.T) {
 	if part != partDev && part != partHoldout2 {
 		t.Fatalf("%s=%q: want %s or %s (the first holdout part is used up)", evalSetPartEnv, part, partDev, partHoldout2)
 	}
-	format := envOr(evalSetStoreEnv, storePrefix)
+	format := envOr(evalSetStoreEnv, storeMetadata)
 	metadataMode, err := evalStoreMetadata(format)
 	if err != nil {
 		t.Fatal(err)
@@ -1099,8 +1099,7 @@ func TestEvalSet(t *testing.T) {
 			_, recQ := partSubset(p, qs, outcomes[id])
 			printLines(recallQueryLines(p, id, pq, recQ))
 		}
-		// The thresholds were measured on the prefix format, so the metadata run only prints.
-		if p == partDev && !metadataMode {
+		if p == partDev {
 			m.check(t)
 		}
 	}
@@ -1129,10 +1128,10 @@ func TestEvalSet(t *testing.T) {
 }
 
 const (
-	// recallMaxJunk is the highest dev junk of the three runs at the recall floor (0.833), rounded up to
-	// the next 0.05: a regression guard, not a target. See experiments.md, "Recall floor margins".
+	// recallMaxJunk is the highest dev junk at the recall floor (10 of 12), rounded up to the next
+	// 0.05: a regression guard, not a target. See experiments.md, "Recall floor after the model change".
 	recallMaxJunk = 0.85
-	// recallMaxLost is the number of answered dev queries that recall may lose; none were lost on 2026-12-14.
+	// recallMaxLost is the number of answered dev queries that recall may lose; none were lost on 2026-12-22.
 	recallMaxLost = 0
 	msPerSecond   = 1000
 )

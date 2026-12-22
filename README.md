@@ -132,7 +132,7 @@ Every setting has a command-line flag and an environment variable. A flag overri
 | `-url` | `GRAPHANN_URL` | `http://10.0.1.21:38888` | Base URL of the GraphANN server. |
 | `-tenant` | `GRAPHANN_TENANT` | `<user>-claude` | Tenant name. See the next section. |
 | `-index` | `GRAPHANN_INDEX` | Git repository identity | Index name. See the next section. |
-| `-recall-min-score` | `GRAPHANN_RECALL_MIN_SCORE` | `0.77` | Dense score floor of `memory_recall`. |
+| `-recall-min-score` | `GRAPHANN_RECALL_MIN_SCORE` | `0.61` | Dense score floor of `memory_recall`. |
 | `-recall-min-rerank` | `GRAPHANN_RECALL_MIN_RERANK` | retired | Ignored. A start with either one logs one warning and does not fail. Recall no longer uses a rerank floor. |
 | `-store-metadata` | `GRAPHANN_STORE_METADATA` | on | Store new memories in metadata mode. `-store-metadata=false` or `0` stores the text prefix. See `memory_store`. The variable accepts `1`, `true`, `0` and `false`. |
 | `-no-update-check` | `GRAPHANN_UPDATE_CHECK` | on | Turn the update notice off. The variable turns it off with `0` or `false`. See "Update notice". |
@@ -371,11 +371,11 @@ Rollback: a release older than this one shows a memory written in metadata mode 
 | `query` | string | yes | none | none |
 | `k` | integer | no | 5 | 20 |
 
-Recall returns one result per memory, best match first, and shows the dense score of each result. It drops a result with a dense score below 0.77. Earlier releases also asked the server for rerank scores and dropped a result below a rerank floor of -8.94. That floor sat 0.008 below the score of a correct memory and lost it in some runs, and with a margin it no longer removed junk, so recall now uses the dense floor only.
+Recall returns one result per memory, best match first, and shows the dense score of each result. It drops a result with a dense score below 0.61. Earlier releases also asked the server for rerank scores and dropped a result below a rerank floor of -8.94. That floor sat 0.008 below the score of a correct memory and lost it in some runs, and with a margin it no longer removed junk, so recall now uses the dense floor only.
 
 A result that passes can still be unrelated, because answered and unanswered queries overlap in score. Check a low score before you use the result. If recall drops every result, it says that no stored memory matched well enough and that `memory_search` shows weaker matches with their scores.
 
-The floor comes from a small evaluation set. On that set, 10 of 12 unanswered dev queries still returned a result. `experiments.md` has the numbers.
+The floor comes from a small evaluation set and holds for one embedding model. On that set, 9 or 10 of 12 unanswered dev queries still returned a result. After a model change, run `TestEvalRecallCanary` and measure the floor again. `experiments.md` has the numbers.
 
 ### memory_search
 
