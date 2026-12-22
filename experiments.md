@@ -694,3 +694,31 @@ The offsets are byte offsets. Each chunk is an exact slice of the stored text, w
 - The metadata format needs no second copy of the text.
 - A chunk of about 400 bytes is shorter than the 400-character search limit in many cases, so a hit from a long memory is often not cut. A hit from a later chunk is therefore marked as a part of a longer memory. A hit from the first chunk cannot be told from a short memory, because the hit carries no chunk count. This is a known limit.
 - Two runs show one chunking. The numbers are small: one memory of each kind.
+
+## Metadata storage as the default (GRAPH-424, 2026-12-22)
+
+Ticket: GRAPH-424. Metadata mode is now the default. `-store-metadata=false` or `GRAPHANN_STORE_METADATA=0` keeps the prefix format.
+
+### Command
+
+```
+GRAPHANN_EVALSET=1 GRAPHANN_EVALSET_PART=dev|holdout2 GRAPHANN_EVALSET_STORE=prefix|metadata GRAPHANN_URL=http://10.0.1.21:38888 go test -run 'TestEvalSet$' -count=1 -v .
+```
+
+Four runs, one throwaway tenant each, each deleted and confirmed gone. The server reported dimension 768 for a new index. Each configuration ran once, so the noise floor is not measured.
+
+### Result
+
+| measure | dev prefix | dev metadata | holdout2 prefix | holdout2 metadata |
+|---------|------------|--------------|-----------------|-------------------|
+| search: MRR@5, recall@5 | 0.852, 1.000 | 0.852, 1.000 | 0.974, 1.000 | 0.974, 1.000 |
+| recall at floor 0.77: lost answers | 12 | 12 | 18 | 17 |
+| recall at floor 0.77: junk | 0.083 | 0.083 | 0.000 | 0.000 |
+| exact duplicate: minimum, mean | 0.9050, 0.9556 | 0.9045, 0.9813 | 0.9045, 0.9557 | 0.9048, 0.9812 |
+| superseded, no replace: newer first (dev, 3 pairs) | 0.667 | 0.333 | not measured | not measured |
+
+### Reading
+
+Search ranks the two formats the same. Recall loses as many answers or one less with clean text. One superseded pair of three ranks the older memory first with clean text, when the store does not use `replaces`.
+
+The recall floor of 0.77 is not valid on this server, for either format. On 2026-12-14 the lowest answered dev top score was about 0.80 and recall lost no answer. In these runs it is 0.65, and recall loses 12 of 18 dev answers. (Inferred from the new dimension, not proven: the server now uses a different embedding model.) The floor needs a new measurement. This change does not move it.
