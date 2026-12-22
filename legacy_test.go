@@ -300,3 +300,47 @@ func TestLegacyStoreDedupAgainstPrefixedDocument(t *testing.T) {
 		t.Errorf("docs = %d, want %d", len(h.fake.docs), len(legacyCorpus))
 	}
 }
+
+// v029Records are the records that the release v0.2.9 binary wrote to a live GraphANN server,
+// copied from the server: external id and chunk text.
+var v029Records = []struct{ ext, text, line string }{
+	{
+		"mem_935857326236ec76d4c0510b03318362",
+		"[kind:decision tags:deploy,argocd source:docs/ops.md] Deploys of the billing service go through ArgoCD, never kubectl apply",
+		"(#0) [scope:project date:undated kind:decision tags:deploy,argocd source:docs/ops.md] Deploys of the billing service go through ArgoCD, never kubectl apply",
+	},
+	{
+		"mem_cba8dba656c2ad451bd93ff2e716f56b",
+		"[kind:preference] The user prefers tabs over spaces in Go files",
+		"(#1) [scope:project date:undated kind:preference] The user prefers tabs over spaces in Go files",
+	},
+	{
+		"mem_e0cf600404a37bf09d218ffec705c680",
+		"Zażółć gęślą jaźń: the staging database runs Postgres 17",
+		"(#2) [scope:project date:undated] Zażółć gęślą jaźń: the staging database runs Postgres 17",
+	},
+}
+
+func TestV029RecordsReadBack(t *testing.T) {
+	h := newHarness(t, func(f *fakeAPI) {
+		for _, r := range v029Records {
+			seedDoc(f, r.ext, r.text)
+		}
+	})
+	list, err := h.call(t, toolListRecent, nil)
+	if err != nil || list.IsError {
+		t.Fatalf("list_recent: err=%v res=%+v", err, list)
+	}
+	for id, r := range v029Records {
+		if text := resultText(t, list); !strings.Contains(text, r.line+"\n") {
+			t.Errorf("list_recent missing %q\n%s", r.line, text)
+		}
+		got, err := h.call(t, toolGet, map[string]any{"id": id})
+		if err != nil || got.IsError {
+			t.Fatalf("get %d: err=%v res=%+v", id, err, got)
+		}
+		if text := resultText(t, got); !strings.Contains(text, r.line+"\n") {
+			t.Errorf("get missing %q\n%s", r.line, text)
+		}
+	}
+}
