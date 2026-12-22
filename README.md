@@ -134,7 +134,7 @@ Every setting has a command-line flag and an environment variable. A flag overri
 | `-index` | `GRAPHANN_INDEX` | Git repository identity | Index name. See the next section. |
 | `-recall-min-score` | `GRAPHANN_RECALL_MIN_SCORE` | `0.77` | Dense score floor of `memory_recall`. |
 | `-recall-min-rerank` | `GRAPHANN_RECALL_MIN_RERANK` | retired | Ignored. A start with either one logs one warning and does not fail. Recall no longer uses a rerank floor. |
-| `-store-metadata` | `GRAPHANN_STORE_METADATA` | off | Store new memories in metadata mode. See `memory_store`. The variable accepts `1`, `true`, `0` and `false`. |
+| `-store-metadata` | `GRAPHANN_STORE_METADATA` | on | Store new memories in metadata mode. `-store-metadata=false` or `0` stores the text prefix. See `memory_store`. The variable accepts `1`, `true`, `0` and `false`. |
 | `-no-update-check` | `GRAPHANN_UPDATE_CHECK` | on | Turn the update notice off. The variable turns it off with `0` or `false`. See "Update notice". |
 | `-version` | none | off | Print the version and exit. A release binary prints its tag. A local build prints `dev`. |
 
@@ -347,11 +347,11 @@ The agent, not the server, decides what a new fact replaces. A known limit: on a
 
 When a store is not skipped, the reply lists up to 3 existing memories that score at or above the duplicate threshold of 0.75 and do not state the same thing. Each entry shows its id, date, kind and full text. The reply adds this sentence: "A high score means the same topic, not the same claim. If the new memory replaces one of these, call memory_store again with the same text and replaces set to its id." The second call finds the new text already stored, marks the old memory as replaced by it, and stores nothing twice. A replaced memory is never listed. A store with `replaces` lists none.
 
-By default, `kind`, `tags` and `source` are stored as a prefix on the text, for example `[kind:decision tags:db source:chat] text`. Results show the kind, tags and source as metadata and the text without the prefix. Memories in this format have no date.
+With metadata mode off, `kind`, `tags` and `source` are stored as a prefix on the text, for example `[kind:decision tags:db source:chat] text`. Results show the kind, tags and source as metadata and the text without the prefix. Memories in this format have no date.
 
 #### Metadata mode
 
-Start the server with `-store-metadata` or `GRAPHANN_STORE_METADATA=1` to turn on metadata mode. A flag overrides the variable. The default stays the prefix format, because the recall thresholds were measured on it. The metadata format has one measurement so far (see `experiments.md`, "Metadata storage"), and the thresholds need a new measurement before the default changes.
+Metadata mode is the default. Start the server with `-store-metadata=false` or `GRAPHANN_STORE_METADATA=0` to store the prefix format. A flag overrides the variable. The comparison of the two formats is in `experiments.md`, "Metadata storage as the default".
 
 In metadata mode:
 

@@ -51,17 +51,17 @@ const (
 	recallMinRerankFlag = "recall-min-rerank"
 )
 
-// storeMetadataEnv turns on metadata mode for memory_store. A flag overrides it.
+// storeMetadataEnv turns metadata mode for memory_store off with 0 or false. A flag overrides it.
 const storeMetadataEnv = "GRAPHANN_STORE_METADATA"
 
-// storeMetadataFromEnv reads storeMetadataEnv. An unset or blank value is off; a value other than
+// storeMetadataFromEnv reads storeMetadataEnv. An unset or blank value is on; a value other than
 // 1, true, 0 or false is an error.
 func storeMetadataFromEnv(getenv func(string) string) (bool, error) {
 	raw := strings.TrimSpace(getenv(storeMetadataEnv))
 	switch strings.ToLower(raw) {
-	case "", "0", "false":
+	case "0", "false":
 		return false, nil
-	case "1", "true":
+	case "", "1", "true":
 		return true, nil
 	}
 	return false, fmt.Errorf("%s=%q: want 1, true, 0 or false", storeMetadataEnv, raw)
@@ -70,7 +70,7 @@ func storeMetadataFromEnv(getenv func(string) string) (bool, error) {
 // registerStoreFlag defines -store-metadata on fs with the default env, so a flag wins over its
 // environment variable. The returned function reads the parsed value.
 func registerStoreFlag(fs *flag.FlagSet, env bool) func() bool {
-	on := fs.Bool("store-metadata", env, "store memories as clean text with metadata (or $"+storeMetadataEnv+")")
+	on := fs.Bool("store-metadata", env, "store memories as clean text with metadata; =false stores the text prefix (or $"+storeMetadataEnv+")")
 	return func() bool { return *on }
 }
 

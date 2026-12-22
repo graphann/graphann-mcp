@@ -184,8 +184,8 @@ func TestStoreMetadataFromEnv(t *testing.T) {
 		want    bool
 		wantErr bool
 	}{
-		{"unset is off", "", false, false},
-		{"blank is off", "  ", false, false},
+		{"unset is on", "", true, false},
+		{"blank is on", "  ", true, false},
 		{"1", "1", true, false},
 		{"true", "true", true, false},
 		{"upper case true", "TRUE", true, false},
@@ -222,7 +222,7 @@ func TestStoreMetadataFlagOverridesEnv(t *testing.T) {
 		env  bool
 		want bool
 	}{
-		{"default is off", nil, false, false},
+		{"env off", nil, false, false},
 		{"env on", nil, true, true},
 		{"flag on", []string{"-store-metadata"}, false, true},
 		{"flag off wins over env on", []string{"-store-metadata=false"}, true, false},
