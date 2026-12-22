@@ -19,7 +19,7 @@ concurrency:
 
 # The jobs call the shared composite actions and pass each secret by name.
 # A reusable workflow of a different owner does not get `secrets: inherit`,
-# so the Homebrew tap token never reached the shared release workflow.
+# so it would not receive the Homebrew tap token.
 jobs:
   preflight:
     name: Preflight

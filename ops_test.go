@@ -124,7 +124,7 @@ func TestStoreDedupTaggedShortMemory(t *testing.T) {
 		t.Fatal(err)
 	}
 	stored := encodeMemoryText("fact", nil, "", text)
-	f.scores[stored] = 0.86 // prefix dilution lowers the live score of exact duplicates
+	f.scores[stored] = 0.86 // a duplicate well below a perfect score is still caught
 	r, err := m.Store(ctx, StoreArgs{Text: text})
 	if err != nil || r.Duplicate == nil {
 		t.Fatalf("tagged duplicate must be skipped: %+v %v", r, err)
@@ -1316,7 +1316,7 @@ func TestStoreRequestCounts(t *testing.T) {
 		name     string
 		metadata bool
 	}{
-		// Release v0.10.9: one duplicate probe and one write.
+		// A plain store costs one duplicate probe and one write.
 		{nil, map[string]any{"text": newFact},
 			map[string]int{"Search": 1, "AddDocuments": 1, "GetDocument": 0, "GetLiveStats": 0, "LookupEntry": 0, "DeleteDocument": 0}, "plain store, prefix format", false},
 		{replaceShapes[0].seed, map[string]any{"text": newFact, "replaces": 0},

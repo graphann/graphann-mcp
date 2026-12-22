@@ -26,10 +26,10 @@ const (
 // both JSON decoding and the auto-generated MCP input schema via
 // github.com/google/jsonschema-go.
 type StoreArgs struct {
+	Scope string `json:"scope,omitempty" jsonschema:"project (default) or shared. Use shared only for a fact that holds for every project of this user, such as a general preference or a tool convention, never for a fact about one project and never for a secret. replaces refers to a memory of the same scope."`
 	// Replaces is a pointer so that document id 0 is not the same as an omitted argument.
-	Scope    string   `json:"scope,omitempty" jsonschema:"project (default) or shared. Use shared only for a fact that holds for every project of this user, such as a general preference or a tool convention, never for a fact about one project and never for a secret. replaces refers to a memory of the same scope."`
 	Replaces *int     `json:"replaces,omitempty" jsonschema:"optional document id (the #N shown by memory_search, memory_recall and memory_list_recent) of an outdated memory that this one replaces, because the fact changed. The old memory stays in the index with a replaced marker, and memory_recall stops returning it. Leave it out unless the new memory replaces an existing one; 0 is a valid id."`
-	Text     string   `json:"text" jsonschema:"the fact, preference, decision, or note to remember. Keep it self-contained — future recall will retrieve this verbatim."`
+	Text     string   `json:"text" jsonschema:"the fact, preference, decision, or note to remember. Keep it self-contained. memory_recall shows the matching part of a memory, cut at 300 characters; memory_get returns the full text."`
 	Kind     string   `json:"kind,omitempty" jsonschema:"optional category such as fact, preference, decision, event, todo, or reference. Stored with the memory."`
 	Source   string   `json:"source,omitempty" jsonschema:"optional source hint: file path, URL, or a short conversational marker."`
 	Tags     []string `json:"tags,omitempty" jsonschema:"optional free-form tags for filtering and future retrieval. Short lowercase words are best."`
