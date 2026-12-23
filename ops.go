@@ -410,6 +410,12 @@ func (m *Memory) Store(ctx context.Context, args StoreArgs) (StoreResult, error)
 
 // retireError tells the agent that the new memory exists and the old one is still active.
 func retireError(oldID int, lead string, cause error) error {
+	switch {
+	case errors.Is(cause, errRemovedMore):
+		return fmt.Errorf("%s, but the delete of memory #%d went wrong: %w", lead, oldID, cause)
+	case errors.Is(cause, errSharedID):
+		return fmt.Errorf("%s, but memory #%d is still active: %w", lead, oldID, cause)
+	}
 	return fmt.Errorf("%s, but memory #%d is still active: %w. Call %s id=%d to remove it",
 		lead, oldID, cause, forgetToolName, oldID)
 }
@@ -417,9 +423,10 @@ func retireError(oldID int, lead string, cause error) error {
 // oldMemory is a memory that a store retires. meta is the raw metadata of a record in the
 // metadata format, which the retire keeps.
 type oldMemory struct {
-	meta map[string]any
-	ext  string
-	hit  Hit
+	meta   map[string]any
+	ext    string
+	hit    Hit
+	chunks int
 }
 
 // readOld reads the memory with document id id for a replace. It refuses an unknown id and a
@@ -435,9 +442,12 @@ func (m *Memory) readOld(ctx context.Context, id int) (oldMemory, error) {
 		return oldMemory{}, notFound
 	}
 	if err != nil {
-		return oldMemory{}, fmt.Errorf("replace: lookup failed: %w", err)
+		return oldMemory{}, lookupError("replace", id, err)
 	}
-	o := oldMemory{ext: doc.ExternalID, hit: Hit{DocID: id, HasDoc: true, Text: joinChunks(doc.Chunks), Scope: m.scopeName}}
+	if !oneDocument(doc.Chunks) {
+		return oldMemory{}, sharedIDError("replace", id)
+	}
+	o := oldMemory{ext: doc.ExternalID, chunks: len(doc.Chunks), hit: Hit{DocID: id, HasDoc: true, Text: joinChunks(doc.Chunks), Scope: m.scopeName}}
 	if strings.HasPrefix(o.ext, metadataIDPrefix) {
 		if m.lookup == nil {
 			return oldMemory{}, errNoLookup
@@ -494,10 +504,101 @@ func (m *Memory) retire(ctx context.Context, old oldMemory, byExt string) error 
 	if inPlace {
 		return nil
 	}
-	if _, err := m.Client.DeleteDocument(ctx, m.TenantID, m.IndexID, old.hit.DocID); err != nil {
+	if old.ext == "" {
+		if err := m.checkUnchanged(ctx, old); err != nil {
+			return err
+		}
+	}
+	if _, err := m.remove(ctx, old.hit.DocID, old.ext, old.chunks); err != nil {
 		return fmt.Errorf("delete the original after the marked copy was written: %w", err)
 	}
 	return nil
+}
+
+// checkUnchanged reads old again before a delete by document id, because a write after the first
+// read can give the id to a second document.
+func (m *Memory) checkUnchanged(ctx context.Context, old oldMemory) error {
+	doc, err := m.Client.GetDocument(ctx, m.TenantID, m.IndexID, old.hit.DocID)
+	if err != nil {
+		return fmt.Errorf("read the original again before its delete: %w", err)
+	}
+	if doc == nil || doc.ExternalID != "" || !oneDocument(doc.Chunks) || joinChunks(doc.Chunks) != old.hit.Text {
+		return fmt.Errorf("document id %d no longer names only that memory, so it was not deleted: %w", old.hit.DocID, errSharedID)
+	}
+	return nil
+}
+
+var (
+	// errSharedID means a document id names more than one document.
+	errSharedID = errors.New("the id names more than one document")
+	// errRemovedNothing means a delete succeeded without removing a chunk.
+	errRemovedNothing = errors.New("the server removed nothing, so the memory can still exist, or it was already gone")
+	// errRemovedMore means a delete removed more than the memory it was for.
+	errRemovedMore = errors.New("the server removed more than one document")
+)
+
+func sharedIDError(op string, id int) error {
+	return fmt.Errorf("%s: document id %d cannot be used: %w. Nothing was changed", op, id, errSharedID)
+}
+
+// lookupError explains a failed read by document id. The server answers 409 on an index with more
+// than one shard.
+func lookupError(op string, id int, err error) error {
+	if errors.Is(err, graphann.ErrConflict) {
+		return fmt.Errorf("%s: this index has more than one shard, where document id %d does not name one memory. Nothing was changed: %w", op, id, err)
+	}
+	return fmt.Errorf("%s: lookup failed: %w", op, err)
+}
+
+// oneDocument reports whether the chunks of a read by document id belong to one document. The server
+// returns the chunks of every document with that id, ordered by chunk index. Inside one document no
+// index repeats, and chunks whose byte ranges overlap hold the same bytes there. The order of the
+// ranges proves nothing: a chunk can start before the one ahead of it. Documents that were added with
+// their own vectors have no offsets and all share document id 0.
+func oneDocument(chunks []graphann.DocumentChunk) bool {
+	if len(chunks) == 1 {
+		return true
+	}
+	for i, c := range chunks {
+		if c.Text == "" || c.End-c.Start != len(c.Text) || (i > 0 && c.ChunkIndex <= chunks[i-1].ChunkIndex) {
+			return false
+		}
+		for _, p := range chunks[:i] {
+			from, to := max(p.Start, c.Start), min(p.End, c.End)
+			if from < to && p.Text[from-p.Start:to-p.Start] != c.Text[from-c.Start:to-c.Start] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// remove deletes one memory by its external id, or by document id when it has none, and checks that
+// the server removed that memory only. chunks is the chunk count of the memory. The server can report
+// fewer for a compacted document, so only a larger count is an error. A caller without an external id
+// must know that the document id names one document.
+func (m *Memory) remove(ctx context.Context, id int, ext string, chunks int) (int, error) {
+	docs, removed := 1, 0
+	if ext == "" {
+		del, err := m.Client.DeleteDocument(ctx, m.TenantID, m.IndexID, id)
+		if err != nil {
+			return 0, err
+		}
+		removed = del.DeletedChunks
+	} else {
+		del, err := m.Client.BulkDeleteByExternalIDs(ctx, m.TenantID, m.IndexID, graphann.BulkDeleteByExternalIDsRequest{ExternalIDs: []string{ext}})
+		if err != nil {
+			return 0, err
+		}
+		docs, removed = del.DocumentsDeleted, del.ChunksDeleted
+	}
+	switch {
+	case docs > 1 || removed > chunks:
+		return removed, fmt.Errorf("memory #%d has %d chunk(s), and %d were removed: %w", id, chunks, removed, errRemovedMore)
+	case docs == 0 || removed == 0:
+		return 0, fmt.Errorf("memory #%d: %w", id, errRemovedNothing)
+	}
+	return removed, nil
 }
 
 // write stores the new memory in the format of this process.
@@ -731,7 +832,7 @@ func (m *Memory) Get(ctx context.Context, id int) (Hit, error) {
 		return Hit{}, fmt.Errorf("no memory with document id %d", id)
 	}
 	if err != nil {
-		return Hit{}, fmt.Errorf("get: lookup failed: %w", err)
+		return Hit{}, lookupError("get", id, err)
 	}
 	text, exact := rebuildChunks(doc.Chunks)
 	h := Hit{DocID: id, HasDoc: true, Text: text, Rebuilt: !exact, Scope: m.scopeName}
@@ -774,19 +875,18 @@ func (m *Memory) forgetByID(ctx context.Context, id int) (ForgetResult, error) {
 		return ForgetResult{}, fmt.Errorf("no memory with document id %d", id)
 	}
 	if err != nil {
-		return ForgetResult{}, fmt.Errorf("forget: lookup failed: %w", err)
+		return ForgetResult{}, lookupError("forget", id, err)
+	}
+	if !oneDocument(doc.Chunks) {
+		return ForgetResult{}, sharedIDError("forget", id)
 	}
 	h := Hit{DocID: id, HasDoc: true, Text: joinChunks(doc.Chunks), Scope: m.scopeName}
 	h.applyEntry(m.entryOf(ctx, doc.ExternalID))
-	return m.deleteDoc(ctx, h)
-}
-
-func (m *Memory) deleteDoc(ctx context.Context, h Hit) (ForgetResult, error) {
-	del, err := m.Client.DeleteDocument(ctx, m.TenantID, m.IndexID, h.DocID)
+	removed, err := m.remove(ctx, id, doc.ExternalID, len(doc.Chunks))
 	if err != nil {
 		return ForgetResult{}, fmt.Errorf("forget: delete failed: %w", err)
 	}
-	return ForgetResult{Removed: true, Deleted: h, Chunks: del.DeletedChunks}, nil
+	return ForgetResult{Removed: true, Deleted: h, Chunks: removed}, nil
 }
 
 // RecentItem is one memory returned by ListRecent.
@@ -816,6 +916,9 @@ func (m *Memory) ListRecent(ctx context.Context, k int) (items []RecentItem, tot
 	for id := stats.Documents - 1; id >= 0 && len(items) < k && lookups < maxLookups; id-- {
 		lookups++
 		doc, derr := m.Client.GetDocument(ctx, m.TenantID, m.IndexID, id)
+		if errors.Is(derr, graphann.ErrConflict) {
+			return nil, 0, lookupError("list_recent", id, derr)
+		}
 		if derr != nil || doc == nil || len(doc.Chunks) == 0 {
 			continue // deleted or transient: keep walking
 		}
@@ -927,7 +1030,7 @@ func (m *Memory) Related(ctx context.Context, id, k, hops int) (RelatedResult, e
 		return RelatedResult{Refused: fmt.Sprintf("no memory with document id %d", id)}, nil
 	}
 	if err != nil {
-		return RelatedResult{}, fmt.Errorf("related: lookup failed: %w", err)
+		return RelatedResult{}, lookupError("related", id, err)
 	}
 	src := Hit{DocID: id, HasDoc: true, Text: stripTagPrefix(joinChunks(doc.Chunks)), Scope: m.scopeName}
 	if doc.ExternalID == "" {

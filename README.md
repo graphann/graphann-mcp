@@ -325,7 +325,7 @@ A reader never sees the old memory retired while the new one is missing. If step
 
 The reply of a replace shows the retired memory in a data block under the line `Replaced memory:`, so the agent sees what it retired. If that memory did not score high against the new text, the reply adds a warning. A real update can use different words, so the warning does not block the replace. To undo a replace, call `memory_store` with the text of the replaced memory: the duplicate check ignores replaced memories, so this stores an active memory again.
 
-A memory in the metadata format is rewritten in place under its own external id. A memory in the prefix format, with or without an external id, is written as a marked copy under a new `mem2_` id, and the original is deleted after the copy is checked. The text of the copy keeps its prefix. In both cases the server gives the old memory a new document id, and the reply says so. Find it again with `memory_search`.
+A memory in the metadata format is rewritten in place under its own external id. A memory in the prefix format, with or without an external id, is written as a marked copy under a new `mem2_` id, and the original is deleted after the copy is checked. The delete uses the external id of the original. An original without one is read again first, and is deleted by its document id only if that id still names it alone. The text of the copy keeps its prefix. In both cases the server gives the old memory a new document id, and the reply says so. Find it again with `memory_search`.
 
 What "replaced" means for each tool:
 
@@ -420,6 +420,13 @@ Get returns the full text of one memory, never cut, in the same data block. An u
 | `query` | string | one of the two | A description of the memory. Lists candidates and deletes nothing. |
 
 A delete is permanent and cannot be undone. Only a call with `id` deletes. An unknown `id` returns an error. A call with both `id` and `query` is an error (`pass id or query, not both`) and deletes nothing. A call with only `id: 0` deletes document 0, because ids start at 0.
+
+The document id only finds the memory. The server then deletes it by its external id, and checks that the GraphANN server removed that memory only:
+
+- A document id that names more than one document is an error, and nothing is deleted. `replaces` of `memory_store` has the same rule.
+- A memory without an external id is deleted by its document id, and only when that id names one document.
+- If the GraphANN server removes nothing, or removes more than the memory, the reply is an error that says so.
+- On an index with more than one shard, a document id does not name one memory. The GraphANN server answers 409, and `memory_forget`, `memory_get`, `memory_related`, `memory_list_recent` and `replaces` return an error that says so. Nothing is deleted.
 
 A call with `query` deletes nothing. It returns at most 5 matches, each with its id, scope, date, kind and text, and says that nothing was deleted. Call `memory_forget` again with the `id` of the memory to delete. The list holds only matches that score at least 0.35.
 
@@ -551,6 +558,9 @@ Do not tune on a holdout part.
 | `memory_recall` returns nothing for a memory you stored. | The match scored below the recall floor. Use `memory_search` to see the score, and rephrase the query. |
 | `memory_recall` returns an unrelated memory. | Check the content of the result. A result above the floor can still be unrelated. |
 | `memory_forget` lists candidates and deletes nothing. | A query never deletes. Call it again with the `id` from the list. |
+| `the id names more than one document` | Several documents of the index have this document id, so the server refuses to delete or replace by it. Read them with `memory_search`. |
+| `this index has more than one shard` | A document id does not name one memory on such an index. Use `memory_search` and `memory_recall`, which work. |
+| `the server removed nothing` | The memory was already gone, or GraphANN did not delete it. This can happen to a memory without an external id. Check with `memory_get`. |
 | `memory_store` reports "Skipped". | An equivalent memory exists. The message shows its id. |
 | Memory is missing after you move or rename a project. | A repository with a remote `origin` keeps its index. Without a remote, the index follows the path of the repository. Set `GRAPHANN_INDEX` to the old index name; the startup log of the old location shows it. |
 

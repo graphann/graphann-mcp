@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -39,6 +40,8 @@ type fakeAPI struct {
 	splitLong bool
 	// blindSearch makes every plain text search return nothing, so a duplicate check misses.
 	blindSearch bool
+	// sharded models an index with several shards: a read or delete by integer id answers 409.
+	sharded bool
 }
 
 type fakeDoc struct {
@@ -49,6 +52,16 @@ type fakeDoc struct {
 	// was not split, and GetDocument then reports no offsets.
 	offsets [][2]int
 	deleted bool
+	// intID, when set, is the integer id that the server reports. Several documents can share one.
+	intID *int
+}
+
+// id returns the integer id of the document at position pos.
+func (d *fakeDoc) id(pos int) int {
+	if d.intID != nil {
+		return *d.intID
+	}
+	return pos
 }
 
 // Chunk sizes of the live instance, measured on 2026-12-14: chunks of about 400 bytes that overlap by
@@ -273,7 +286,7 @@ func (f *fakeAPI) Search(_ context.Context, _, ix string, r graphann.SearchReque
 			if rid == "" {
 				rid = fmt.Sprintf("c%d-%d", id, ci)
 			}
-			md := map[string]any{"document_id": float64(id), "chunk_index": float64(ci)}
+			md := map[string]any{"document_id": float64(d.id(id)), "chunk_index": float64(ci)}
 			for k, v := range d.meta {
 				md[k] = v
 			}
@@ -303,35 +316,79 @@ func (f *fakeAPI) Search(_ context.Context, _, ix string, r graphann.SearchReque
 	return &graphann.SearchResponse{Results: all, Total: len(all)}, nil
 }
 
+// GetDocument returns the chunks of every live document with integer id id, ordered by chunk index,
+// and the external id of the first chunk, as the live server does.
 func (f *fakeAPI) GetDocument(_ context.Context, _, ix string, id int) (*graphann.DocumentResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.tally("GetDocument")
-	docs := *f.docsOf(ix)
-	if id < 0 || id >= len(docs) || docs[id].deleted {
+	if f.sharded {
+		return nil, graphann.ErrConflict
+	}
+	out := &graphann.DocumentResponse{DocumentID: id}
+	for pos, d := range *f.docsOf(ix) {
+		if d.deleted || d.id(pos) != id {
+			continue
+		}
+		if len(out.Chunks) == 0 {
+			out.ExternalID = d.externalID
+		}
+		for i, c := range d.chunks {
+			ch := graphann.DocumentChunk{Text: c, ChunkIndex: i}
+			if d.offsets != nil {
+				ch.Start, ch.End = d.offsets[i][0], d.offsets[i][1]
+			}
+			out.Chunks = append(out.Chunks, ch)
+		}
+	}
+	if len(out.Chunks) == 0 {
 		return nil, graphann.ErrNotFound
 	}
-	out := &graphann.DocumentResponse{DocumentID: id, ExternalID: docs[id].externalID}
-	for i, c := range docs[id].chunks {
-		ch := graphann.DocumentChunk{Text: c, ChunkIndex: i}
-		if docs[id].offsets != nil {
-			ch.Start, ch.End = docs[id].offsets[i][0], docs[id].offsets[i][1]
-		}
-		out.Chunks = append(out.Chunks, ch)
-	}
+	sort.SliceStable(out.Chunks, func(i, j int) bool { return out.Chunks[i].ChunkIndex < out.Chunks[j].ChunkIndex })
 	return out, nil
 }
 
+// DeleteDocument deletes every document with integer id id. An unknown id is a success with 0
+// chunks, as on the live server.
 func (f *fakeAPI) DeleteDocument(_ context.Context, _, ix string, id int) (*graphann.DeleteDocumentResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.tally("DeleteDocument")
-	docs := *f.docsOf(ix)
-	if id < 0 || id >= len(docs) || docs[id].deleted {
-		return nil, graphann.ErrNotFound
+	if f.sharded {
+		return nil, graphann.ErrConflict
 	}
-	docs[id].deleted = true
-	return &graphann.DeleteDocumentResponse{DocumentID: id, DeletedChunks: len(docs[id].chunks)}, nil
+	out := &graphann.DeleteDocumentResponse{DocumentID: id}
+	for pos, d := range *f.docsOf(ix) {
+		if !d.deleted && d.id(pos) == id {
+			d.deleted = true
+			out.DeletedChunks += len(d.chunks)
+		}
+	}
+	return out, nil
+}
+
+// BulkDeleteByExternalIDs counts the external ids that lost a chunk, not the documents, as the live
+// server does.
+func (f *fakeAPI) BulkDeleteByExternalIDs(_ context.Context, _, ix string, r graphann.BulkDeleteByExternalIDsRequest) (*graphann.BulkDeleteByExternalIDsResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.tally("BulkDeleteByExternalIDs")
+	out := &graphann.BulkDeleteByExternalIDsResponse{IndexID: ix, DeletedPerID: map[string]int{}}
+	for _, ext := range r.ExternalIDs {
+		n := 0
+		for _, d := range *f.docsOf(ix) {
+			if !d.deleted && d.externalID == ext {
+				d.deleted = true
+				n += len(d.chunks)
+			}
+		}
+		out.DeletedPerID[ext] = n
+		out.ChunksDeleted += n
+		if n > 0 {
+			out.DocumentsDeleted++
+		}
+	}
+	return out, nil
 }
 
 func (f *fakeAPI) GetLiveStats(_ context.Context, _, ix string) (*graphann.LiveStatsResponse, error) {

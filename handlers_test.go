@@ -102,6 +102,13 @@ func (f *failingAPI) DeleteDocument(ctx context.Context, t, i string, id int) (*
 	return f.fakeAPI.DeleteDocument(ctx, t, i, id)
 }
 
+func (f *failingAPI) BulkDeleteByExternalIDs(ctx context.Context, t, i string, r graphann.BulkDeleteByExternalIDsRequest) (*graphann.BulkDeleteByExternalIDsResponse, error) {
+	if f.deleteErr != nil {
+		return nil, f.deleteErr
+	}
+	return f.fakeAPI.BulkDeleteByExternalIDs(ctx, t, i, r)
+}
+
 func (f *failingAPI) LookupEntry(ctx context.Context, t, i, ext string) (*graphann.ListDocumentEntry, error) {
 	if f.lookupErr != nil {
 		return nil, f.lookupErr
@@ -1680,6 +1687,7 @@ func TestDefaultScopeRequestsAreUnchanged(t *testing.T) {
 	start := func() map[string]int {
 		out := requestsOf(h.fake)
 		out["Search"], out["AddDocuments"], out["DeleteDocument"] = len(h.fake.searches), len(h.fake.adds), h.fake.calls["DeleteDocument"]
+		out["BulkDeleteByExternalIDs"] = h.fake.calls["BulkDeleteByExternalIDs"]
 		return out
 	}
 	cases := []struct {
@@ -1692,7 +1700,7 @@ func TestDefaultScopeRequestsAreUnchanged(t *testing.T) {
 		{map[string]any{"id": 0}, map[string]int{"GetDocument": 1}, "get", toolGet},
 		{map[string]any{"id": 0}, map[string]int{"GetDocument": 1, "Search": 1}, "related", toolRelated},
 		{map[string]any{"query": "zero"}, map[string]int{"Search": 1}, "forget by query", toolForget},
-		{map[string]any{"id": 1}, map[string]int{"GetDocument": 1, "DeleteDocument": 1}, "forget by id", toolForget},
+		{map[string]any{"id": 1}, map[string]int{"GetDocument": 1, "BulkDeleteByExternalIDs": 1}, "forget by id", toolForget},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
