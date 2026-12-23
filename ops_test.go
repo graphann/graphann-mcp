@@ -1307,6 +1307,7 @@ func TestStoreRequestCounts(t *testing.T) {
 	counts := func(f *fakeAPI) map[string]int {
 		out := requestsOf(f)
 		out["Search"], out["AddDocuments"], out["DeleteDocument"] = len(f.searches), len(f.adds), f.calls["DeleteDocument"]
+		out["BulkDeleteByExternalIDs"] = f.calls["BulkDeleteByExternalIDs"]
 		return out
 	}
 	cases := []struct {
@@ -1318,13 +1319,13 @@ func TestStoreRequestCounts(t *testing.T) {
 	}{
 		// A plain store costs one duplicate probe and one write.
 		{nil, map[string]any{"text": newFact},
-			map[string]int{"Search": 1, "AddDocuments": 1, "GetDocument": 0, "GetLiveStats": 0, "LookupEntry": 0, "DeleteDocument": 0}, "plain store, prefix format", false},
+			map[string]int{"Search": 1, "AddDocuments": 1, "GetDocument": 0, "GetLiveStats": 0, "LookupEntry": 0, "DeleteDocument": 0, "BulkDeleteByExternalIDs": 0}, "plain store, prefix format", false},
 		{replaceShapes[0].seed, map[string]any{"text": newFact, "replaces": 0},
-			map[string]int{"Search": 1, "AddDocuments": 2, "GetDocument": 1, "GetLiveStats": 0, "LookupEntry": 2, "DeleteDocument": 0}, "replace of a mem2_ record", false},
+			map[string]int{"Search": 1, "AddDocuments": 2, "GetDocument": 1, "GetLiveStats": 0, "LookupEntry": 2, "DeleteDocument": 0, "BulkDeleteByExternalIDs": 0}, "replace of a mem2_ record", false},
 		{replaceShapes[1].seed, map[string]any{"text": newFact, "replaces": 0},
-			map[string]int{"Search": 1, "AddDocuments": 2, "GetDocument": 1, "GetLiveStats": 0, "LookupEntry": 1, "DeleteDocument": 1}, "replace of a legacy mem_ record", false},
+			map[string]int{"Search": 1, "AddDocuments": 2, "GetDocument": 1, "GetLiveStats": 0, "LookupEntry": 1, "DeleteDocument": 0, "BulkDeleteByExternalIDs": 1}, "replace of a legacy mem_ record", false},
 		{replaceShapes[2].seed, map[string]any{"text": newFact, "replaces": 0},
-			map[string]int{"Search": 1, "AddDocuments": 2, "GetDocument": 1, "GetLiveStats": 0, "LookupEntry": 1, "DeleteDocument": 1}, "replace of a record without external id", false},
+			map[string]int{"Search": 1, "AddDocuments": 2, "GetDocument": 2, "GetLiveStats": 0, "LookupEntry": 1, "DeleteDocument": 1, "BulkDeleteByExternalIDs": 0}, "replace of a record without external id", false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

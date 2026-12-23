@@ -23,6 +23,7 @@ type graphAPI interface {
 	AddDocuments(ctx context.Context, tenantID, indexID string, req graphann.AddDocumentsRequest) (*graphann.AddDocumentsResponse, error)
 	GetDocument(ctx context.Context, tenantID, indexID string, docID int) (*graphann.DocumentResponse, error)
 	DeleteDocument(ctx context.Context, tenantID, indexID string, docID int) (*graphann.DeleteDocumentResponse, error)
+	BulkDeleteByExternalIDs(ctx context.Context, tenantID, indexID string, req graphann.BulkDeleteByExternalIDsRequest) (*graphann.BulkDeleteByExternalIDsResponse, error)
 	GetLiveStats(ctx context.Context, tenantID, indexID string) (*graphann.LiveStatsResponse, error)
 }
 
