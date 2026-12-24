@@ -261,6 +261,9 @@ func (f *fakeAPI) Search(_ context.Context, _, ix string, r graphann.SearchReque
 	if r.NovelOnly && f.novelEmpty {
 		return &graphann.SearchResponse{}, nil
 	}
+	if r.ContextBudget != nil && r.GroupBy != "" {
+		return nil, fmt.Errorf("context_budget cannot be combined with group_by: %w", graphann.ErrValidation)
+	}
 	query, source := r.Query, -1
 	if r.RelatedTo != "" {
 		for id, d := range docs {
@@ -286,6 +289,9 @@ func (f *fakeAPI) Search(_ context.Context, _, ix string, r graphann.SearchReque
 			if rid == "" {
 				rid = fmt.Sprintf("c%d-%d", id, ci)
 			}
+			if !matchesFilter(d.meta, r.Filter.MetadataFilter) {
+				continue
+			}
 			md := map[string]any{"document_id": float64(d.id(id)), "chunk_index": float64(ci)}
 			for k, v := range d.meta {
 				md[k] = v
@@ -302,6 +308,9 @@ func (f *fakeAPI) Search(_ context.Context, _, ix string, r graphann.SearchReque
 	}
 	if len(all) > r.K {
 		all = all[:r.K]
+	}
+	if r.ContextBudget != nil {
+		all = spendBudget(all, r.ContextBudget.Tokens)
 	}
 	if r.Hops >= 2 && len(all) > 1 {
 		via := all[0]
