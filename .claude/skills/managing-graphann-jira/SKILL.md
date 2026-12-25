@@ -170,6 +170,7 @@ Rules:
 |---|---|
 | Writing to the showlabel site | Check `getAccessibleAtlassianResources` lists `graphann.atlassian.net` before the first write of a session. |
 | Recording a request only in chat, memory or a ledger | Create the ticket in the same turn. |
+| Creating a ticket without a search | First search for two or three words of the fault, also in closed tickets: `project = GRAPH AND text ~ "<words>"`. If a ticket exists, comment there. |
 | A one-line description | Fill the four sections with read evidence. |
 | Done with no PR link or no dates | Comment the merged PR URL, set Start date and Due date, then transition. |
 | Done on a green branch | In Review until the commit is on main; Done after the release or deploy comment when it must be live. |
