@@ -141,6 +141,8 @@ func (f *fakeAPI) GetTenant(_ context.Context, id string) (*graphann.Tenant, err
 }
 
 func (f *fakeAPI) CreateTenant(_ context.Context, r graphann.CreateTenantRequest) (*graphann.Tenant, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	id := "t_" + r.ID
 	f.tenants[id] = true
 	return &graphann.Tenant{ID: id}, nil
@@ -172,6 +174,8 @@ func (f *fakeAPI) ListIndexes(_ context.Context, tenantID string) (*graphann.Lis
 }
 
 func (f *fakeAPI) CreateIndex(_ context.Context, tenantID string, r graphann.CreateIndexRequest) (*graphann.Index, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	id := "i_" + r.ID
 	if _, taken := f.indexes[id]; taken {
 		return nil, graphann.ErrConflict
@@ -261,6 +265,9 @@ func (f *fakeAPI) Search(_ context.Context, _, ix string, r graphann.SearchReque
 	if r.NovelOnly && f.novelEmpty {
 		return &graphann.SearchResponse{}, nil
 	}
+	if r.ContextBudget != nil && r.GroupBy != "" {
+		return nil, fmt.Errorf("context_budget cannot be combined with group_by: %w", graphann.ErrValidation)
+	}
 	query, source := r.Query, -1
 	if r.RelatedTo != "" {
 		for id, d := range docs {
@@ -286,6 +293,9 @@ func (f *fakeAPI) Search(_ context.Context, _, ix string, r graphann.SearchReque
 			if rid == "" {
 				rid = fmt.Sprintf("c%d-%d", id, ci)
 			}
+			if !matchesFilter(d.meta, r.Filter.MetadataFilter) {
+				continue
+			}
 			md := map[string]any{"document_id": float64(d.id(id)), "chunk_index": float64(ci)}
 			for k, v := range d.meta {
 				md[k] = v
@@ -302,6 +312,9 @@ func (f *fakeAPI) Search(_ context.Context, _, ix string, r graphann.SearchReque
 	}
 	if len(all) > r.K {
 		all = all[:r.K]
+	}
+	if r.ContextBudget != nil {
+		all = spendBudget(all, r.ContextBudget.Tokens)
 	}
 	if r.Hops >= 2 && len(all) > 1 {
 		via := all[0]

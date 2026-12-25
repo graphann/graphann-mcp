@@ -71,6 +71,8 @@ type SearchArgs struct {
 	Query string `json:"query" jsonschema:"natural-language query describing what to find in memory"`
 	Scope string `json:"scope,omitempty" jsonschema:"project (default), shared, or all for both merged. The shared index holds facts that hold for every project of this user."`
 
+	NarrowArgs
+
 	K int `json:"k,omitempty" jsonschema:"maximum number of results (default 10, max 100)"`
 }
 
@@ -80,6 +82,7 @@ func registerSearch(server *mcp.Server, mem *Memory, f *formatter) {
 		Description: "Call this during the work to answer a specific question from memory, or to check whether a fact is stored. " +
 			"Returns ranked results with similarity scores and ids, and has no score floor, so weak matches show too. " +
 			"Set scope to shared or all to read the shared memory. " +
+			"filter, since, until and max_tokens narrow the result. " +
 			"At the start of a task, call memory_recall instead.",
 		Annotations: readAnnotations(),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args SearchArgs) (*mcp.CallToolResult, any, error) {
@@ -87,13 +90,16 @@ func registerSearch(server *mcp.Server, mem *Memory, f *formatter) {
 		if res != nil {
 			return res, nil, nil
 		}
+		narrow, err := args.narrow()
+		if err != nil {
+			return errorResult(err.Error()), nil, nil
+		}
 		if err := mem.Ensure(ctx); err != nil {
 			return errorResult(fmt.Sprintf("bootstrap: %v", err)), nil, nil
 		}
-		k, o := clampK(args.K, searchDefaultK, searchMaxK), queryOpts{Collapse: true}
+		k, o := clampK(args.K, searchDefaultK, searchMaxK), queryOpts{Collapse: true, Narrow: narrow}
 		var hits []Hit
 		var failed bool
-		var err error
 		switch args.Scope {
 		case "", scopeProject:
 			hits, err = mem.Query(ctx, q, k, o)
@@ -110,7 +116,7 @@ func registerSearch(server *mcp.Server, mem *Memory, f *formatter) {
 		if err != nil {
 			return errorResult(fmt.Sprintf("search: %v", err)), nil, nil
 		}
-		return withUnreadable(f.search(q, hits))(failed)
+		return withNotes(f.search(q, hits))(failed, narrow.active() && len(hits) == 0)
 	})
 }
 
@@ -119,7 +125,8 @@ func registerSearch(server *mcp.Server, mem *Memory, f *formatter) {
 // RecallArgs is the schema for the memory_recall tool.
 type RecallArgs struct {
 	Query string `json:"query" jsonschema:"what context to pull from memory for the current task"`
-	K     int    `json:"k,omitempty" jsonschema:"maximum number of items to return (default 5, max 20)"`
+	NarrowArgs
+	K int `json:"k,omitempty" jsonschema:"maximum number of items to return (default 5, max 20)"`
 }
 
 func registerRecall(server *mcp.Server, mem *Memory, f *formatter, rc recallConfig) {
@@ -129,6 +136,7 @@ func registerRecall(server *mcp.Server, mem *Memory, f *formatter, rc recallConf
 			"Returns the memories most relevant to the task description, best match first. " +
 			"It hides matches below its score thresholds, and shows the score of each result. " +
 			"It also reads the shared memory of this user, when one exists. " +
+			"filter, since, until and max_tokens narrow the result. " +
 			"For a specific question during the work, call memory_search instead.",
 		Annotations: readAnnotations(),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args RecallArgs) (*mcp.CallToolResult, any, error) {
@@ -136,14 +144,20 @@ func registerRecall(server *mcp.Server, mem *Memory, f *formatter, rc recallConf
 		if res != nil {
 			return res, nil, nil
 		}
+		narrow, err := args.narrow()
+		if err != nil {
+			return errorResult(err.Error()), nil, nil
+		}
 		if err := mem.Ensure(ctx); err != nil {
 			return errorResult(fmt.Sprintf("bootstrap: %v", err)), nil, nil
 		}
-		hits, failed, err := mem.QueryAcross(ctx, q, clampK(args.K, recallDefaultK, recallMaxK), rc.opts())
+		o := rc.opts()
+		o.Narrow = narrow
+		hits, failed, err := mem.QueryAcross(ctx, q, clampK(args.K, recallDefaultK, recallMaxK), o)
 		if err != nil {
 			return errorResult(fmt.Sprintf("recall: %v", err)), nil, nil
 		}
-		return withUnreadable(f.recall(q, hits))(failed)
+		return withNotes(f.recall(q, hits))(failed, narrow.active() && len(hits) == 0)
 	})
 }
 
@@ -282,10 +296,13 @@ func registerListRecent(server *mcp.Server, mem *Memory, f *formatter) {
 
 // ---- helpers ------------------------------------------------------------
 
-// withUnreadable returns a function that adds the fixed line when the shared search failed. The line
-// holds no memory text, so it sits outside the data block.
-func withUnreadable(text string, err error) func(failed bool) (*mcp.CallToolResult, any, error) {
-	return func(failed bool) (*mcp.CallToolResult, any, error) {
+// withNotes returns a function that adds the fixed lines of a search: the shared search failed, or a
+// narrowed call found nothing. The lines hold no memory text, so they sit outside the data block.
+func withNotes(text string, err error) func(failed, narrowedOut bool) (*mcp.CallToolResult, any, error) {
+	return func(failed, narrowedOut bool) (*mcp.CallToolResult, any, error) {
+		if err == nil && narrowedOut {
+			text += "\n" + narrowedNote
+		}
 		if err == nil && failed {
 			text += "\n" + sharedUnreadable
 		}

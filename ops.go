@@ -78,6 +78,8 @@ type queryOpts struct {
 	// SkipReplaced leaves out records that carry the replaced marker. The filter runs on the
 	// client, so it can leave fewer than k results.
 	SkipReplaced bool
+	// Narrow holds the metadata filter, the time window and the text budget of the call.
+	Narrow narrowing
 }
 
 // defaultQueryOpts is the retrieval configuration used by the tools.
@@ -114,14 +116,16 @@ type Hit struct {
 	Rerank     float64
 	DocID      int
 	ChunkIndex int
-	HasDoc     bool
-	HasRerank  bool
+	// Tokens is the token count of Text, set only when the search had a text budget.
+	Tokens    int
+	HasDoc    bool
+	HasRerank bool
 	// Rebuilt is set when Text was joined from chunks without usable offsets, so its white space can differ.
 	Rebuilt bool
 }
 
 func toHit(r graphann.SearchResult) Hit {
-	h := Hit{ChunkID: r.ID, Text: r.Text, Score: float64(r.Score)}
+	h := Hit{ChunkID: r.ID, Text: r.Text, Score: float64(r.Score), Tokens: r.Tokens}
 	if r.RerankScore != nil {
 		h.Rerank, h.HasRerank = float64(*r.RerankScore), true
 	}
@@ -256,7 +260,7 @@ func (m *Memory) QueryAcross(ctx context.Context, q string, k int, o queryOpts) 
 		log.Printf("shared search failed: %v", sharedErr)
 		return proj, true, nil
 	}
-	return mergeScopes(proj, shared, k), false, nil
+	return fitTokens(mergeScopes(proj, shared, k), o.Narrow.maxTokens), false, nil
 }
 
 // mergeScopes merges two ranked lists by score, project first on a tie, and keeps at most k. A
@@ -299,11 +303,32 @@ func (m *Memory) Query(ctx context.Context, q string, k int, o queryOpts) ([]Hit
 		// merges the chunks of memories stored before external ids.
 		req.GroupBy, req.MaxPerDoc = graphann.SearchGroupByDocument, 1
 	}
+	req.Filter.MetadataFilter = o.Narrow.metadata
+	if o.Narrow.maxTokens > 0 {
+		// GraphANN refuses group_by with a budget, so collapseByDoc alone merges the chunks.
+		req.GroupBy, req.MaxPerDoc = "", 0
+		req.ContextBudget = &graphann.ContextBudget{Tokens: o.Narrow.maxTokens}
+		if o.SkipReplaced {
+			// A replaced memory must not use the budget and then be dropped here.
+			req.Filter.MetadataFilter = withoutReplaced(o.Narrow.metadata)
+		}
+	}
 	resp, err := m.Client.Search(ctx, m.TenantID, m.IndexID, req)
 	if err != nil {
 		return nil, err
 	}
 	return m.tag(selectHits(resp, k, o)), nil
+}
+
+// withoutReplaced returns the filter md with a rule that leaves out replaced memories. It copies md,
+// because two searches of one call share it.
+func withoutReplaced(md map[string]any) map[string]any {
+	out := maps.Clone(md)
+	if out == nil {
+		out = map[string]any{}
+	}
+	out[metaKeySupersededBy] = map[string]any{"$exists": false}
+	return out
 }
 
 // selectHits keeps the results at or above o.MinScore, collapses them per document when

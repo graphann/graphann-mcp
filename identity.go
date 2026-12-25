@@ -38,6 +38,8 @@ const (
 	resGitRemote = "git-remote"
 	resGitLocal  = "git-local"
 	resDirectory = "directory"
+	// resCredential means that the credentials file of the HTTP mode names the index.
+	resCredential = "credential"
 )
 
 var (
