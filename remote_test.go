@@ -96,6 +96,8 @@ func startRemote(t *testing.T, api graphAPI, lim remoteLimits, origins ...string
 		t.Fatal(err)
 	}
 	srv := httptest.NewTLSServer(newRemoteHandler(ring, origins, lim, false))
+	// A request that never ends must fail its test, not hang it.
+	srv.Client().Timeout = callBound
 	t.Cleanup(srv.Close)
 	return srv
 }
@@ -524,10 +526,10 @@ func TestRemoteEndsALongRequest(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			gated := newGated()
-			t.Cleanup(gated.release)
 			lim := defaultRemoteLimits()
 			lim.call = 200 * time.Millisecond
 			srv := startRemote(t, gated, lim)
+			t.Cleanup(gated.release) // it runs before the server closes, which waits for its requests
 			began := time.Now()
 			status, _, body := post(t, srv, mcpPath, c.header, c.body)
 			if status != http.StatusOK || !strings.Contains(body, c.want) {
