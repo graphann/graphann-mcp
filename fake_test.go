@@ -141,6 +141,8 @@ func (f *fakeAPI) GetTenant(_ context.Context, id string) (*graphann.Tenant, err
 }
 
 func (f *fakeAPI) CreateTenant(_ context.Context, r graphann.CreateTenantRequest) (*graphann.Tenant, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	id := "t_" + r.ID
 	f.tenants[id] = true
 	return &graphann.Tenant{ID: id}, nil
@@ -172,6 +174,8 @@ func (f *fakeAPI) ListIndexes(_ context.Context, tenantID string) (*graphann.Lis
 }
 
 func (f *fakeAPI) CreateIndex(_ context.Context, tenantID string, r graphann.CreateIndexRequest) (*graphann.Index, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	id := "i_" + r.ID
 	if _, taken := f.indexes[id]; taken {
 		return nil, graphann.ErrConflict

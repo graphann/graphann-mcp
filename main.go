@@ -1,5 +1,6 @@
-// Command graphann-mcp is a Model Context Protocol stdio server that exposes
-// a small set of long-term memory tools backed by a remote GraphANN instance.
+// Command graphann-mcp is a Model Context Protocol server that exposes a small
+// set of long-term memory tools backed by a remote GraphANN instance. It speaks
+// stdio, and with -http it serves several users over streamable HTTP instead.
 //
 //	Claude Code  <--stdio JSON-RPC-->  graphann-mcp  <--HTTP-->  GraphANN
 //
@@ -22,9 +23,11 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	graphann "github.com/graphann/graphann-client-go"
@@ -383,6 +386,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("start refused: %v", err)
 	}
+	remoteFrom, err := registerRemoteFlags(flag.CommandLine, os.Getenv)
+	if err != nil {
+		log.Fatalf("start refused: %v", err)
+	}
 	noUpdateCheck := flag.Bool("no-update-check", false, "do not look for a newer release (or $"+updateCheckEnv+"=0)")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
@@ -406,7 +413,35 @@ func main() {
 		log.Printf("warning: %s", updateWarning)
 	}
 
+	// Extend the SDK's default retry budget so the post-create
+	// "index_not_ready" window (live server typically settles within ~10s)
+	// is absorbed transparently by Search/AddDocuments rather than surfaced
+	// to the model. 8 attempts wait about 11s in total, plus up to 20% jitter.
+	retry := graphann.DefaultRetryPolicy()
+	retry.MaxAttempts = 8
+	retry.MaxBackoff = 5 * time.Second
+
+	var tasks []func(context.Context)
+	if checkUpdates && version != devVersion {
+		if checker := newUpdateChecker(version); checker != nil {
+			tasks = append(tasks, checker.Run)
+		}
+	}
+
 	ctx := context.Background()
+	caFile := strings.TrimSpace(os.Getenv(caFileEnv))
+	if remote := remoteFrom(); remote.Addr != "" {
+		if err := singleUserSettings(os.Getenv, flag.CommandLine); err != nil {
+			log.Fatalf("start refused: %v", err)
+		}
+		sctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		err := runRemote(sctx, remoteConfig{settings: remote, url: *url, caFile: caFile, retry: retry, recall: rc, metadata: storeFrom()}, tasks...)
+		stop()
+		if err != nil {
+			log.Fatalf("http: %v", err)
+		}
+		return
+	}
 	explicit := false
 	flag.Visit(func(f *flag.Flag) { explicit = explicit || f.Name == "index" })
 	if explicit {
@@ -423,16 +458,8 @@ func main() {
 
 	log.Printf("start: url=%s tenant=%s", *url, *tenant)
 
-	// Extend the SDK's default retry budget so the post-create
-	// "index_not_ready" window (live server typically settles within ~10s)
-	// is absorbed transparently by Search/AddDocuments rather than surfaced
-	// to the model. 8 attempts wait about 11s in total, plus up to 20% jitter.
-	retry := graphann.DefaultRetryPolicy()
-	retry.MaxAttempts = 8
-	retry.MaxBackoff = 5 * time.Second
-
 	api, closeAPI, transportWarning, err := buildAPI(clientSettings{
-		URL: *url, Tenant: *tenant, APIKey: apiKey, CAFile: strings.TrimSpace(os.Getenv(caFileEnv)), Retry: retry,
+		URL: *url, Tenant: *tenant, APIKey: apiKey, CAFile: caFile, Retry: retry,
 	})
 	if err != nil {
 		log.Fatalf("start refused: %v", err)
@@ -446,12 +473,6 @@ func main() {
 
 	server := newServer(mem, randomNonce, rc)
 
-	var tasks []func(context.Context)
-	if checkUpdates && version != devVersion {
-		if checker := newUpdateChecker(version); checker != nil {
-			tasks = append(tasks, checker.Run)
-		}
-	}
 	if err := serve(ctx, server, &mcp.StdioTransport{}, mem, bootstrapTimeout, tasks...); err != nil {
 		log.Fatalf("server exited: %v", err)
 	}
