@@ -7,6 +7,7 @@
 // At launch the binary resolves a tenant (from $GRAPHANN_TENANT or
 // $USER-claude) and a per-project index (from $GRAPHANN_INDEX, otherwise
 // a name derived from the git repository of $CLAUDE_PROJECT_DIR or $PWD).
+// With -http, a credentials file names them for each user (remote.go).
 // Tenant and index are auto-created on first use if missing. The only local
 // state is the time stamp of the update check.
 package main

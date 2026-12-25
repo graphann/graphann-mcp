@@ -1,6 +1,6 @@
 # graphann-mcp
 
-A Model Context Protocol (MCP) server that gives Claude Code long-term memory. It runs over stdio and stores memories in a [GraphANN](https://github.com/graphann/graphann) instance.
+A Model Context Protocol (MCP) server that gives Claude Code and other agents long-term memory. It runs over stdio, or over HTTPS for agents on other machines, and stores memories in a [GraphANN](https://github.com/graphann/graphann) instance.
 
 ```
 Claude Code  <--stdio JSON-RPC-->  graphann-mcp  <--HTTP-->  GraphANN
@@ -14,6 +14,7 @@ Each project gets its own index. Each user gets their own tenant. Both are creat
 - [Install](#install)
 - [Register the server with Claude Code](#register-the-server-with-claude-code)
 - [Configuration](#configuration)
+- [Remote mode over HTTPS](#remote-mode-over-https)
 - [How tenant and index are chosen](#how-tenant-and-index-are-chosen)
 - [Tools](#tools)
 - [Shared memory](#shared-memory)
@@ -28,9 +29,9 @@ Each project gets its own index. Each user gets their own tenant. Both are creat
 
 - A reachable GraphANN server. The default address is `http://10.0.1.21:38888`.
 - Go 1.27.5 or later, to build from source.
-- Claude Code, or any other MCP client that supports stdio servers.
+- Claude Code, or any other MCP client that supports stdio or streamable HTTP servers.
 
-An API key is optional. See [API key and TLS](#api-key-and-tls).
+The server sends a GraphANN API key with each request when you set one. A key is optional. See [API key and TLS](#api-key-and-tls).
 
 ## Install
 
@@ -136,6 +137,7 @@ A flag overrides its environment variable. The API key and the CA file have no f
 | `-recall-min-rerank` | `GRAPHANN_RECALL_MIN_RERANK` | retired | Ignored. A start with either one logs one warning and does not fail. Recall no longer uses a rerank floor. |
 | `-store-metadata` | `GRAPHANN_STORE_METADATA` | on | Store new memories in metadata mode. `-store-metadata=false` or `0` stores the text prefix. See `memory_store`. The variable accepts `1`, `true`, `0` and `false`. |
 | `-no-update-check` | `GRAPHANN_UPDATE_CHECK` | on | Turn the update notice off. The variable turns it off with `0` or `false`. See "Update notice". |
+| `-http` and `-http-*` | `GRAPHANN_HTTP_*` | off | Serve agents on other machines. See [Remote mode over HTTPS](#remote-mode-over-https). |
 | `-version` | none | off | Print the version and exit. A release binary prints its tag. A local build prints `dev`. |
 
 A recall threshold that is not a finite number stops the start with an error that names the setting. A value of `GRAPHANN_STORE_METADATA` other than `1`, `true`, `0` or `false` also stops the start.
@@ -144,7 +146,7 @@ Log lines go to stderr. Stdout carries only the MCP protocol, so do not redirect
 
 ### API key and TLS
 
-The live GraphANN instance accepts requests without a key, and the server works without one. To use a GraphANN that needs a key, set the key in the environment:
+When a key is set, the server sends it to GraphANN with each request, in the `X-API-Key` header. When no key is set, it sends none. The live GraphANN instance accepts requests without a key. To use a GraphANN that needs a key, set the key in the environment:
 
 | Variable | Meaning |
 |----------|---------|
@@ -185,7 +187,100 @@ The server answers `initialize` at once. It bootstraps the tenant and the index 
 
 These errors still stop the start, because they need no network: an invalid flag or environment value, and an explicit `-index` in the name that is reserved for the shared memory. An index name that the git identity gives and that falls in the reserved name is found by the bootstrap. The server then answers, logs the error, and returns the same error for every tool call.
 
+## Remote mode over HTTPS
+
+By default the server speaks stdio to one local client. With `-http` it serves the same seven tools to agents on other machines, over the streamable HTTP transport of MCP. It then does not use stdio. The endpoint is `/mcp`.
+
+```
+hosted agent  --HTTPS, bearer token-->  graphann-mcp -http  --HTTP(S)-->  GraphANN
+```
+
+### Set it up
+
+1. Make one token for each agent, and its SHA-256:
+
+   ```sh
+   TOKEN=$(openssl rand -hex 32)
+   printf %s "$TOKEN" | sha256sum
+   ```
+
+2. Write the credentials file. It holds the hash, never the token:
+
+   ```json
+   {
+     "users": [
+       {
+         "tenant": "alice-claude",
+         "graphann_api_key_file": "/run/secrets/alice-graphann-key",
+         "credentials": [
+           { "token_sha256": "<64 hex characters>", "index": "billing" }
+         ]
+       }
+     ]
+   }
+   ```
+
+3. Start the server:
+
+   ```sh
+   graphann-mcp -url https://graphann.example.com \
+     -http 0.0.0.0:8443 -http-credentials /etc/graphann-mcp/credentials.json \
+     -http-tls-cert /etc/graphann-mcp/cert.pem -http-tls-key /etc/graphann-mcp/key.pem
+   ```
+
+4. Connect the agent. For Claude Code:
+
+   ```sh
+   claude mcp add --transport http graphann-memory https://mcp.example.com:8443/mcp \
+     --header "Authorization: Bearer $TOKEN"
+   ```
+
+| Flag | Environment variable | Meaning |
+|------|----------------------|---------|
+| `-http` | `GRAPHANN_HTTP_ADDR` | Address to listen on, for example `127.0.0.1:8080`. Empty means that the mode is off. |
+| `-http-credentials` | `GRAPHANN_HTTP_CREDENTIALS_FILE` | The credentials file. The mode does not start without it. |
+| `-http-tls-cert`, `-http-tls-key` | `GRAPHANN_HTTP_TLS_CERT`, `GRAPHANN_HTTP_TLS_KEY` | PEM files of the certificate and its key. |
+| `-http-behind-tls-proxy` | `GRAPHANN_HTTP_BEHIND_TLS_PROXY` | Your statement that a proxy in front ends TLS. |
+| `-http-allowed-origins` | `GRAPHANN_HTTP_ALLOWED_ORIGINS` | Comma-separated `Origin` values to accept. None by default. |
+
+### Credentials file
+
+| Field | Required | Meaning |
+|-------|----------|---------|
+| `tenant` | yes | The GraphANN tenant name of the user. Lower-case letters, digits and single hyphens. A tenant occurs once in the file. |
+| `graphann_api_key_file` | no | A file with the GraphANN API key of this tenant. |
+| `credentials[].token_sha256` | yes | The SHA-256 of the token, in hex. |
+| `credentials[].index` | no | The index that the token opens. The default is `default`. |
+
+- **Several projects.** A hosted agent has no git checkout, so the token selects the index. Give a user one token for each project.
+- **Share memory with a local agent.** Use the tenant and index of the local server. Its log line `bootstrap ok: tenant=t_... index=i_...` shows them. Leave out `t_` and `i_`.
+- **Rotate a token.** Add a second entry with the same index, move the agent, then remove the old entry. The server reads the file, the certificate and the key files only at start, so restart it after a change.
+
+### Security
+
+- **Every request needs a token**, in one `Authorization: Bearer` header. A missing or wrong token gives 401. A token shorter than 32 characters never works. The server compares hashes in constant time, and writes no token, hash or key to a log line or a reply.
+- **The token alone selects the tenant.** No tool argument, header or path can. Each tenant has its own GraphANN client. The shared memory of a user belongs to the same tenant, so other users cannot read it.
+- **No clear text.** The start is refused on an address that is not loopback, unless you set a certificate or state that a proxy ends TLS. With `-http-behind-tls-proxy`, make sure that only the proxy can reach the address.
+- **Browsers.** A request with an `Origin` header that is not on the list gives 403. The server sends no CORS headers, so a web page cannot call it directly.
+- **Settings of one user are refused.** `GRAPHANN_API_KEY`, `GRAPHANN_API_KEY_FILE`, `GRAPHANN_TENANT`, `GRAPHANN_INDEX`, `-tenant` and `-index` stop the start in this mode.
+- **Protect GraphANN itself.** A client that can reach GraphANN directly does not pass these checks. Use API keys and a closed network.
+- **No OAuth.** The server accepts static tokens only. A client that requires an OAuth login cannot connect.
+
+| Limit | Value |
+|-------|-------|
+| Request body | 1 MiB |
+| Rate for one tenant | 5 requests in a second, with a burst of 50 |
+| Requests in progress | 16 for one tenant, 128 in total |
+| Time of one request | 2 minutes |
+
+A request above a limit gives 413, 429 or 503. The transport is stateless: the server makes no session, so the limit on requests in progress is the limit on sessions. It accepts MCP versions 2025-03-26 to 2026-07-28 over HTTP.
+
+The server does not contact GraphANN at start in this mode. The first tool call of a token makes the tenant and the index if they do not exist.
+
 ## How tenant and index are chosen
+
+This section is about stdio mode. In remote mode the credentials file names both.
+
 
 Names are converted to a safe identifier ("slug"). The slug is lower case, uses only letters and digits, joins words with `-`, and has at most 64 characters. An empty name becomes `default`.
 
@@ -368,6 +463,7 @@ Rollback: a release before v0.10.9 shows a memory written in metadata mode witho
 |----------|------|----------|---------|-------|
 | `query` | string | yes | none | none |
 | `k` | integer | no | 5 | 20 |
+| `filter`, `since`, `until`, `max_tokens` | see [Narrow a search or a recall](#narrow-a-search-or-a-recall) | no | none | |
 
 Recall returns one result per memory, best match first, and shows the dense score of each result. It drops a result with a dense score below 0.61. It uses no rerank score.
 
@@ -381,8 +477,30 @@ The floor comes from a small evaluation set and holds for one embedding model. O
 |----------|------|----------|---------|-------|
 | `query` | string | yes | none | none |
 | `k` | integer | no | 10 | 100 |
+| `filter`, `since`, `until`, `max_tokens` | see [Narrow a search or a recall](#narrow-a-search-or-a-recall) | no | none | |
 
 Search returns one result per memory with its score and id. It has no score floor, so it also shows weak matches.
+
+### Narrow a search or a recall
+
+`memory_search` and `memory_recall` take these optional arguments. All given conditions must match.
+
+| Argument | Type | Meaning | GraphANN field |
+|----------|------|---------|----------------|
+| `filter.kind` | string list | One of these kinds. At most 64. | `metadata_filter`, `$in` |
+| `filter.source` | string | Exactly this source. | `metadata_filter`, `$eq` |
+| `since` | string | Stored at or after this moment: a date (UTC) or an RFC 3339 time. | `metadata_filter`, `created_at`, `$gte` |
+| `until` | string | Stored at or before this moment. A date includes the whole day in UTC. | `metadata_filter`, `created_at`, `$lt` or `$lte` |
+| `max_tokens` | integer | Budget for the memory text, 1 to 32768. `0` means no budget. | `context_budget` |
+
+```json
+{ "query": "database choice", "filter": { "kind": ["decision"] }, "since": "2026-12-01", "max_tokens": 1000 }
+```
+
+- **Memories without metadata.** A memory in the prefix format has no metadata, so a filter or a window never returns it. An empty result of a narrowed call says so.
+- **No filter on tags.** GraphANN has no operator that finds one entry in a list. The server refuses an unknown filter field.
+- **Budget.** GraphANN counts the tokens with its own tokenizer, and counts the text of the matching chunk. Labels and headers are extra. A memory that does not fit is left out, and the next one is tried. The budget covers the project and the shared memory together.
+- **Server version.** `max_tokens` needs GraphANN v4.151.81 or later and an index with one shard. An older server refuses the call.
 
 ### memory_list_recent
 
@@ -539,6 +657,9 @@ Do not tune on a holdout part.
 | `bootstrap.go` | Tenant and index lookup and creation, retry after failure. |
 | `ops.go` | Store, query, forget, get and list logic. Thresholds are constants here. |
 | `tools.go` | MCP tool schemas, descriptions and annotations. |
+| `narrow.go` | Filter, time window and text budget of search and recall. |
+| `remote.go` | Remote mode: settings, limits, HTTP handler and server. |
+| `credentials.go` | Credentials file and token check of the remote mode. |
 | `format.go` | Output formatting: the data block, nonce, metadata and cut marker. |
 | `instructions.go` | The server instructions sent to the client. |
 | `identity.go` | Project index name from the git repository. |
@@ -551,6 +672,8 @@ Do not tune on a holdout part.
 
 | Symptom | Likely cause and fix |
 |---------|----------------------|
+| Remote mode answers 401. | The token is missing, unknown or shorter than 32 characters. Hash it with `printf %s`, not `echo`, which adds a line end. |
+| Remote mode answers 403. | The `Origin` is not on the list, or a proxy on the same machine forwards a public `Host` and `-http-behind-tls-proxy` is not set. |
 | The tools do not appear in Claude Code. | Check the path in the configuration. Run the binary by hand. Run `/mcp` and reconnect. |
 | `bootstrap: lookup tenant ...: network error` | The server is unreachable. Check `GRAPHANN_URL` and your network. The next tool call retries. |
 | `create index ...: conflict` | Another tenant owns the plain ID, and the fallback ID is also taken. Set `GRAPHANN_INDEX` to a different name. |
